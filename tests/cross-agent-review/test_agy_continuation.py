@@ -1887,6 +1887,129 @@ class AgyContinuationTests(unittest.TestCase):
         self.assertEqual(2, diag_stale["step_update_count"])
         self.assertIsNone(diag_stale["seconds_since_last_event"])
 
+    @unittest.skipUnless(os.name == "posix", "POSIX real CLI full stderr pipe regression")
+    def test_r2_real_cli_full_stderr_pipe_exits_cleanly_without_hang_or_sigabrt(self) -> None:
+        # Spawn real `python -m scripts.to_agy` with an unread stderr PIPE and flood distinct
+        # step_update events (>128KB > 64KB macOS pipe buffer). CLI MUST exit cleanly with rc=1,
+        # valid stdout timeout JSON, and handoff file (never hang or abort with SIGABRT).
+        bin_dir = self.root / "r2-bin"
+        bin_dir.mkdir()
+        fake_home = self.root / "r2-home"
+        fake_home.mkdir()
+        repo_dir = self.root / "r2-repo"
+        repo_dir.mkdir()
+        art = repo_dir / "target.py"
+        art.write_text("x = 1\n", encoding="utf-8")
+
+        fake_agy = bin_dir / "agy"
+        fake_agy.write_text(
+            "#!" + sys.executable + "\n"
+            "import json, pathlib, sys, time\n"
+            "args = sys.argv[1:]\n"
+            "if '--help' in args:\n"
+            "    print('Usage of agy:')\n"
+            "    print('  --add-dir  Add dir')\n"
+            "    print('  --conversation  Resume')\n"
+            "    print('  --dangerously-skip-permissions  Auto')\n"
+            "    print('  --disable-slash-commands  Disable')\n"
+            "    print('  --input-format  Input (text, stream-json)')\n"
+            "    print('  --output-format  Output (text, json, stream-json)')\n"
+            "    sys.exit(0)\n"
+            "sys.stdin.readline()\n"
+            f"sid = '{SESSION}'\n"
+            "db = pathlib.Path.home() / '.gemini' / 'antigravity-cli' / 'conversations' / (sid + '.db')\n"
+            "db.parent.mkdir(parents=True, exist_ok=True)\n"
+            "db.write_bytes(b'SQLite format 3\\x00fake')\n"
+            "print(json.dumps({'event': 'init', 'conversation_id': sid}), flush=True)\n"
+            "for i in range(1, 500):\n"
+            "    print(json.dumps({'event': 'step_update', 'step_update': {'step_index': i, 'state': 'ACTIVE', 'step_type': 'tool', 'tool_name': f'tool_{i:04d}_' + 'a'*120}}), flush=True)\n"
+            "    if i % 10 == 0:\n"
+            "        time.sleep(0.005)\n"
+            "time.sleep(10)\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+        req = self.root / "r2-req.md"
+        req.write_text("Review target.py.", encoding="utf-8")
+
+        env = {
+            **os.environ,
+            "HOME": str(fake_home),
+            "PYTHONPATH": str(SKILL_DIR),
+            "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
+        }
+        proc = subprocess.Popen(
+            [
+                sys.executable, "-B", "-m", "scripts.to_agy",
+                "--request-file", str(req),
+                "--cd", str(repo_dir),
+                "--handoff-dir", str(self.root / "r2-handoffs"),
+                "--marker-path", str(self.root / "r2-rounds.json"),
+                "--gate-id", "gate-r2-full-pipe",
+                "--artifact-key", "art-r2-full-pipe",
+                "--cost-log", str(self.root / "r2-cost.jsonl"),
+                "--output", str(self.root / "r2-review.md"),
+                "--settings", str(self.root / "absent"),
+                "--artifact-path", "target.py",
+                "--timeout-seconds", "0.7",
+            ],
+            cwd=str(SKILL_DIR),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            # Deliberately DO NOT read proc.stderr while waiting for exit!
+            rc = proc.wait(timeout=3.0)
+            stdout_bytes = proc.stdout.read() if proc.stdout else b""
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+        self.assertEqual(1, rc, f"expected clean exit code 1 (not signal/SIGABRT), got {rc}")
+        payload = json.loads(stdout_bytes.decode("utf-8"))
+        self.assertEqual("timeout", payload["status"])
+        self.assertTrue(payload["resumable"])
+        self.assertTrue(Path(payload["handoff_path"]).is_file())
+
+    def test_r2_oversized_text_delta_alignment_and_agy_error_u2028(self) -> None:
+        # 1) Oversized (>2 MiB) text_delta skipped by tracker MUST NOT report stale timestamp from earlier text_delta.
+        fake_now = [0.0]
+        with mock.patch.object(to_agy.time, "monotonic", side_effect=lambda: fake_now[0]), \
+                mock.patch.object(to_agy, "_MAX_PROGRESS_LINE_BYTES", 256), \
+                contextlib.redirect_stderr(io.StringIO()):
+            tracker = to_agy._AgyProgressTracker(
+                gate_id="gate-oversize", artifact_key="art-oversize", attempt=1, start_monotonic=0.0
+            )
+            fake_now[0] = 0.5
+            line_init = _init_line(SESSION)
+            tracker.feed_chunk(line_init)
+            fake_now[0] = 1.0
+            line_small = (json.dumps({"event": "text_delta", "delta": "hi"}) + "\n").encode("utf-8")
+            tracker.feed_chunk(line_small)
+            fake_now[0] = 8.0
+            line_big = (json.dumps({"event": "text_delta", "delta": "X" * 512}) + "\n").encode("utf-8")
+            tracker.feed_chunk(line_big)
+            fake_now[0] = 9.0
+            snap = tracker.snapshot()
+            tracker.close()
+        parsed = to_agy.parse_agy_stream(line_init + line_small + line_big, allow_trailing_truncation=True)
+        diag = to_agy._build_failure_diagnostics(parsed, elapsed_seconds=9.0, tracker_snapshot=snap)
+        self.assertIsNone(diag["seconds_since_last_event"])
+
+        # 2) AGY_ERROR with unescaped U+2028 inside JSON string MUST still parse cleanly (LF-only framing).
+        err_line = 'AGY_ERROR: {"status":"INTERNAL","reason":"upstream","retryable":true,"short_error":"line1\u2028line2"}\n'
+        parsed_err = to_agy._extract_agy_error(err_line)
+        self.assertIsNotNone(parsed_err)
+        self.assertEqual("INTERNAL", parsed_err["status"])
+        self.assertEqual("upstream", parsed_err["reason"])
+        self.assertIn("line1\u2028line2", parsed_err["short_error"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2323,6 +2323,39 @@ class CommonHardeningTests(unittest.TestCase):
         self.assertNotIn("session_id", ev)
         self.assertNotIn(secret_uuid.upper(), stderr_buf.getvalue())
 
+    def test_r2_proxy_creds_schemeless_short_user_and_diagnostics_keys_tuples(self) -> None:
+        # 1) Schemeless proxy URL, standalone username, and short (<3 char) password MUST all be redacted.
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "alice_proxy:pw@proxy.example.com:8080"}):
+            sensitive = common._known_sensitive_values("/nonexistent/settings.json", None)
+        redacted = common._redact_sensitive_text(
+            "user=alice_proxy pass=pw pair=alice_proxy:pw url=alice_proxy:pw@proxy.example.com:8080",
+            sensitive,
+        )
+        self.assertNotIn("alice_proxy", redacted)
+        self.assertNotIn("=pw", redacted)
+
+        # 2) fail_closed diagnostics MUST redact sensitive values in dict keys AND nested tuples.
+        secret_tok = "AIzaSyDiagKeyAndTupleSecret123456"
+        with tempfile.TemporaryDirectory() as directory:
+            handoff_path = common.fail_closed(
+                str(Path(directory) / "handoffs"),
+                "gate-r2-diag-struct",
+                "other_error",
+                "failed",
+                "Req.",
+                sensitive_values=[secret_tok],
+                reviewer="Antigravity",
+                diagnostics={
+                    f"key-{secret_tok}": (f"tup-{secret_tok}", [f"list-{secret_tok}"]),
+                },
+            )
+            text = Path(handoff_path).read_text(encoding="utf-8")
+            self.assertNotIn(secret_tok, text)
+            json_block = text.split("```json\n", 1)[1].split("\n```", 1)[0]
+            parsed = json.loads(json_block)
+            self.assertIn("key-[REDACTED]", parsed)
+            self.assertEqual(["tup-[REDACTED]", ["list-[REDACTED]"]], parsed["key-[REDACTED]"])
+
 
 _AGY_VALID_HELP = """Usage of agy:
   --add-dir                       Add a directory to the workspace (repeatable)

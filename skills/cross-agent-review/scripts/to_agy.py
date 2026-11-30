@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import collections
 import errno
+import io
 import json
 import math
 import os
@@ -527,10 +528,12 @@ def _safe_stdout_path(path: object, sensitive_values: Optional[list]) -> Optiona
 def _extract_agy_error(
     stderr_text: str, sensitive_values: Optional[list] = None
 ) -> Optional[dict]:
-    """Parse the last structured `AGY_ERROR: {...}` JSON line from stderr."""
+    """Parse the last structured `AGY_ERROR: {...}` JSON line using strict LF framing."""
     if not isinstance(stderr_text, str) or not stderr_text:
         return None
-    for raw_line in reversed(stderr_text.splitlines()):
+    for raw_line in reversed(stderr_text.split("\n")):
+        if raw_line.endswith("\r"):
+            raw_line = raw_line[:-1]
         line = raw_line.strip()
         if not line.startswith(_AGY_ERROR_PREFIX):
             continue
@@ -639,12 +642,20 @@ def _build_failure_diagnostics(
 
     elapsed_val = _finite_nonneg_seconds(elapsed_seconds)
     tracker_aligned = (
-        parsed is None
-        or (
-            bool(snap.get("init_received", False)) == init_received
-            and int(snap.get("step_update_count", 0)) == step_update_count
-            and bool(snap.get("result_received", False)) == result_received
-            and snap.get("last_event_type") == last_event_type
+        int(snap.get("skipped_oversized_lines", 0)) == 0
+        and (
+            parsed is None
+            or (
+                int(snap.get("total_events", 0)) == len(parsed.get("observed_events") or [])
+                and bool(snap.get("init_received", False)) == init_received
+                and int(snap.get("step_update_count", 0)) == step_update_count
+                and bool(snap.get("result_received", False)) == result_received
+                and snap.get("last_event_type") == last_event_type
+                and snap.get("last_step_index") == last_step_index
+                and snap.get("last_step_type") == last_step_type
+                and snap.get("last_step_state") == last_step_state
+                and snap.get("last_tool_name") == last_tool_name
+            )
         )
     )
     since_last = (
@@ -670,6 +681,16 @@ def _build_failure_diagnostics(
         "agy_error": agy_error,
         "agy_log_path": _safe_stdout_path(log_file, sensitive_values),
     }
+
+
+def _stream_has_posix_fd(stream: Any) -> bool:
+    if os.name != "posix":
+        return False
+    try:
+        fd = stream.fileno()
+    except (AttributeError, ValueError, OSError, io.UnsupportedOperation):
+        return False
+    return isinstance(fd, int) and not isinstance(fd, bool) and fd >= 0
 
 
 class _AgyProgressTracker:
@@ -701,6 +722,8 @@ class _AgyProgressTracker:
         self._last_event_monotonic: Optional[float] = None
         self._buf = bytearray()
         self._discarding_oversized_line = False
+        self._total_events = 0
+        self._skipped_oversized_lines = 0
         self._init_received = False
         self._result_received = False
         self._session_id: Optional[str] = None
@@ -727,12 +750,27 @@ class _AgyProgressTracker:
                     self._artifact_key,
                     self._attempt,
                     stream=stream,
+                    nonblocking=True,
                     **kwargs,
                 )
             except Exception:
                 pass
 
-    def _emit_locked(self, event: str, now: float) -> None:
+    def _emit_direct_batch(self, direct_batch: list) -> None:
+        for stream, kwargs in direct_batch:
+            try:
+                emit_review_progress(
+                    self._gate_id,
+                    self._artifact_key,
+                    self._attempt,
+                    stream=stream,
+                    nonblocking=True,
+                    **kwargs,
+                )
+            except Exception:
+                pass
+
+    def _emit_locked(self, event: str, now: float, direct_batch: list) -> None:
         self._last_emit_monotonic = now
         if self._closed:
             return
@@ -747,7 +785,11 @@ class _AgyProgressTracker:
             "sensitive_values": self._sensitive_values,
             "continuation_index": self._continuation_index,
         }
-        self._queue.append((sys.stderr, kwargs))
+        stream = sys.stderr
+        if _stream_has_posix_fd(stream):
+            direct_batch.append((stream, kwargs))
+            return
+        self._queue.append((stream, kwargs))
         if self._writer_thread is None:
             try:
                 thread = threading.Thread(target=self._writer_loop, daemon=True)
@@ -779,6 +821,7 @@ class _AgyProgressTracker:
     def feed_chunk(self, chunk: bytes) -> None:
         if not chunk:
             return
+        direct_batch: list = []
         with self._lock:
             completed_lines: list = []
             pos = 0
@@ -798,9 +841,11 @@ class _AgyProgressTracker:
                 pos = nl + 1
                 if self._discarding_oversized_line:
                     self._discarding_oversized_line = False
+                    self._skipped_oversized_lines += 1
                     self._buf.clear()
                     continue
                 if len(self._buf) + len(piece) > _MAX_PROGRESS_LINE_BYTES:
+                    self._skipped_oversized_lines += 1
                     self._buf.clear()
                     continue
                 self._buf.extend(piece)
@@ -822,6 +867,7 @@ class _AgyProgressTracker:
                 if not isinstance(ev_name, str) or not ev_name:
                     continue
                 now = time.monotonic()
+                self._total_events += 1
                 self._last_event_monotonic = now
                 self._last_event_type = ev_name
                 if ev_name == "init":
@@ -829,7 +875,7 @@ class _AgyProgressTracker:
                     conv_id = _validate_uuid(obj.get("conversation_id"))
                     if conv_id is not None and not _is_sensitive_id(conv_id, self._sensitive_values):
                         self._session_id = conv_id
-                    self._emit_locked("init", now)
+                    self._emit_locked("init", now, direct_batch)
                 elif ev_name == "step_update":
                     self._step_update_count += 1
                     s_idx, s_type, s_state, s_tool = _extract_step_update_fields(obj)
@@ -848,19 +894,24 @@ class _AgyProgressTracker:
                     ):
                         self._last_step_sig = sig
                         self._last_step_emit_monotonic = now
-                        self._emit_locked("step_update", now)
+                        self._emit_locked("step_update", now, direct_batch)
                 elif ev_name == "result":
                     self._result_received = True
-                    self._emit_locked("result", now)
+                    self._emit_locked("result", now, direct_batch)
+        if direct_batch:
+            self._emit_direct_batch(direct_batch)
 
     def maybe_heartbeat(self) -> None:
+        direct_batch: list = []
         with self._lock:
             now = time.monotonic()
             interval = float(HEARTBEAT_INTERVAL_SECONDS)
             if not math.isfinite(interval) or interval <= 0:
                 return
             if (now - self._last_emit_monotonic) >= interval:
-                self._emit_locked("heartbeat", now)
+                self._emit_locked("heartbeat", now, direct_batch)
+        if direct_batch:
+            self._emit_direct_batch(direct_batch)
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -871,6 +922,8 @@ class _AgyProgressTracker:
                 else None
             )
             return {
+                "total_events": self._total_events,
+                "skipped_oversized_lines": self._skipped_oversized_lines,
                 "init_received": self._init_received,
                 "result_received": self._result_received,
                 "step_update_count": self._step_update_count,

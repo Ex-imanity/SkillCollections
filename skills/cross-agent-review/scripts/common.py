@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import io
 import json
 import math
 import os
 import re
+import select
+import stat
 import sys
 import tempfile
 import time
@@ -455,8 +458,9 @@ def _extract_proxy_credentials(raw_url: str) -> list:
     """Return credential substrings embedded in a proxy URL's userinfo, if any."""
     if not isinstance(raw_url, str) or "@" not in raw_url:
         return []
+    to_parse = raw_url if "://" in raw_url else f"http://{raw_url}"
     try:
-        parsed = urlsplit(raw_url)
+        parsed = urlsplit(to_parse)
     except ValueError:
         return []
     if not (parsed.username or parsed.password):
@@ -467,10 +471,11 @@ def _extract_proxy_credentials(raw_url: str) -> list:
         for candidate in (raw_userinfo, unquote(raw_userinfo)):
             if candidate and candidate not in found:
                 found.append(candidate)
-    if parsed.password:
-        for candidate in (parsed.password, unquote(parsed.password)):
-            if candidate and len(candidate) >= 3 and candidate not in found:
-                found.append(candidate)
+    for part in (parsed.username, parsed.password):
+        if part:
+            for candidate in (part, unquote(part)):
+                if candidate and candidate not in found:
+                    found.append(candidate)
     return found
 
 
@@ -563,6 +568,59 @@ def emit_review_started(
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True), file=sys.stderr, flush=True)
 
 
+def _try_nonblocking_posix_fd_write(stream: Any, payload_bytes: bytes) -> bool:
+    """Best-effort non-blocking POSIX fd write (drops cleanly on full pipe/socket).
+
+    Returns True when ``stream`` is backed by a real POSIX file descriptor and
+    handled (written or dropped), or False when caller should use ``stream.write``.
+    """
+    if os.name != "posix":
+        return False
+    try:
+        fd = stream.fileno()
+    except (AttributeError, ValueError, OSError, io.UnsupportedOperation):
+        return False
+    if not isinstance(fd, int) or isinstance(fd, bool) or fd < 0:
+        return False
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError:
+        return False
+    if stat.S_ISREG(mode):
+        view = memoryview(payload_bytes)
+        offset = 0
+        while offset < len(payload_bytes):
+            try:
+                written = os.write(fd, view[offset:])
+            except OSError:
+                return True
+            if written <= 0:
+                return True
+            offset += written
+        return True
+    if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
+        pipe_buf = 512
+        try:
+            conf_val = os.pathconf(fd, "PC_PIPE_BUF")
+            if isinstance(conf_val, int) and conf_val >= 512:
+                pipe_buf = conf_val
+        except (OSError, ValueError, AttributeError):
+            pass
+        if stat.S_ISFIFO(mode) and len(payload_bytes) > pipe_buf:
+            return True
+    try:
+        _, writable, _ = select.select([], [fd], [], 0.0)
+    except (OSError, ValueError):
+        return True
+    if not writable:
+        return True
+    try:
+        os.write(fd, payload_bytes)
+    except OSError:
+        pass
+    return True
+
+
 def emit_review_progress(
     gate_id: str,
     artifact_key: str,
@@ -578,12 +636,16 @@ def emit_review_progress(
     sensitive_values: Optional[list] = None,
     continuation_index: Optional[int] = None,
     stream: Any = None,
+    nonblocking: bool = False,
 ) -> None:
     """Emit a redacted stderr progress event without changing stdout.
 
     Shared contract for reviewer adapters (`to_agy`, and future adoption by
     `to_codex`/`to_claude`/`to_grok`) so callers can distinguish startup stalls
     (`step_count == 0`) from active tool execution or model reasoning.
+    When ``nonblocking=True`` on POSIX real file descriptors (e.g. pipes), writes
+    directly via readiness-checked ``os.write`` and drops if the pipe is full so
+    stderr backpressure never blocks the caller or process shutdown.
     """
     try:
         elapsed = float(elapsed_seconds)
@@ -613,6 +675,8 @@ def emit_review_progress(
         payload["continuation"] = continuation_index
     target = sys.stderr if stream is None else stream
     line = json.dumps(payload, ensure_ascii=True, sort_keys=True, allow_nan=False) + "\n"
+    if nonblocking and _try_nonblocking_posix_fd_write(target, line.encode("utf-8")):
+        return
     target.write(line)
     target.flush()
 
@@ -647,15 +711,22 @@ def _normalize_cost_usd(value: object) -> Optional[float]:
     return None
 
 
-def _redact_value(value: Any, sensitive_values: Optional[list] = None) -> Any:
+def _redact_value(
+    value: Any, sensitive_values: Optional[list] = None, *, redact_keys: bool = False
+) -> Any:
     if isinstance(value, str):
         return _redact_sensitive_text(value, sensitive_values)
     if isinstance(value, float) and not math.isfinite(value):
         return None
     if isinstance(value, dict):
-        return {k: _redact_value(v, sensitive_values) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_redact_value(item, sensitive_values) for item in value]
+        return {
+            (_redact_sensitive_text(k, sensitive_values) if (redact_keys and isinstance(k, str)) else k): _redact_value(
+                v, sensitive_values, redact_keys=redact_keys
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_redact_value(item, sensitive_values, redact_keys=redact_keys) for item in value]
     return value
 
 
@@ -702,7 +773,7 @@ def fail_closed(
     diag_section = ""
     if isinstance(diagnostics, dict) and diagnostics:
         try:
-            safe_diag = _redact_value(diagnostics, sensitive_values)
+            safe_diag = _redact_value(diagnostics, sensitive_values, redact_keys=True)
             diag_json = json.dumps(
                 safe_diag,
                 ensure_ascii=True,
