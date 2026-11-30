@@ -1,8 +1,8 @@
 ---
 name: case-lite-lark
-version: 0.2.4
+version: 0.3.0
 description: >-
-  使用 lark-cli 从飞书 Docx、Wiki 或原生 Markdown 中手动选章，为单一功能点生成测试用例并可选写回搬山。
+  使用 lark-cli 从飞书 Docx、Wiki 或原生 Markdown 中手动选章，为单一功能点生成测试用例并可选写回搬山，也可同步 full.md 与已写回的搬山用例。
   用户明确说 case-lite-lark、lark-cli 版用例生成，或要求在云端 Claude Code 中不配置 stdio MCP 生成小需求用例时使用。
   保留选章、补充信息、场景分层复核、完整用例审核和可选自检；适用于 1-2 篇主要文档及经用户确认纳入的子文档。
 compatibility: Python 3.10+、lark-cli（媒体与接入契约已核对 1.0.98）、具备图片读取能力的 Agent；可选搬山 HTTP 服务。
@@ -17,6 +17,8 @@ metadata:
 `lark-cli --as user`，不注册 MCP，不读取 CLI token。已安装并配置 CLI 时直接复用当前
 上下文；平台复用绑定配置；本地未配置时才导入用户指定的内部团队应用，成员各自授权。
 这是独立安装单元，运行时不访问原始 case-lite 或 FeishuMCP 仓库。
+
+已写回用例的同步任务直接进入[同步操作指南](references/banshan-sync.md)，输入为 `full.md` 和搬山 caseId。该入口只需 Python 和搬山端点。
 
 ## 入口与运行条件
 
@@ -219,3 +221,7 @@ python3 "{skill}/scripts/writeback.py" "{产物根目录}/full.md" \
 检查 `writeback-log.json` 的 success；验证通过才更新迭代索引。
 搬山仍依赖既有 HTTP 服务，可用 `BANSHAN_MCP_ENDPOINT` 指定同业务部署端点。
 不要求在 Claude Code 中注册任何 MCP server。
+
+### 写回后的搬山同步
+
+用户说「从搬山同步」「把本地用例同步回搬山」或提到已在搬山手改时，跳到[同步操作指南](references/banshan-sync.md)，从现有 `full.md` 和 caseId 开始。首次写回后若已配置同步端点，运行 `case_sync.py bind` 验证并记录基线。收尾时提示用户，搬山上的手改完成后可说「从搬山同步这个用例」。再次提交已有用例时，先用 `case_sync.py check`，按摘要决定方向。

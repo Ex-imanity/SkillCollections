@@ -1,7 +1,7 @@
 ---
 name: case-lite
-version: 1.2.1
-description: 小需求测试用例生成 skill。用户提供飞书 Docx、Wiki 或云空间原生 Markdown 文件链接 → 浏览并手动选择章节 → 生成场景结构 → 生成完整用例 → 可选 agent 自检补漏 → 写回搬山。不含模块拆分和自动选章，适用于单一功能点的小需求。当用户说"小需求用例"、"简单需求生成用例"、"case-lite"，或明确只有 1-2 篇文档且无需模块拆分时触发。
+version: 1.3.0
+description: 小需求测试用例生成 skill。用户提供飞书 Docx、Wiki 或云空间原生 Markdown 文件链接 → 浏览并手动选择章节 → 生成场景结构 → 生成完整用例 → 可选 agent 自检补漏 → 写回搬山。不含模块拆分和自动选章，适用于单一功能点的小需求。当用户说"小需求用例"、"简单需求生成用例"、"case-lite"，或明确只有 1-2 篇文档且无需模块拆分时触发。也用于同步本技能产物 full.md 与搬山用例。
 ---
 
 # case-lite：小需求用例生成
@@ -13,6 +13,8 @@ description: 小需求测试用例生成 skill。用户提供飞书 Docx、Wiki 
 - 无模块拆分、无自动选章、无质量门禁
 - 用户主导章节选择，AI 专注生成
 - 可独立分发，不依赖 skills-migration 其他模块
+
+已写回用例的同步任务直接进入[同步操作指南](references/banshan-sync.md)，输入为 `full.md` 和搬山 caseId。该入口只需 Python 和搬山端点。
 
 ## 环境要求
 
@@ -699,7 +701,7 @@ download_board_as_image(board_tokens=["token_1"], document_id=document_id, board
      --case-id {caseId} --modifier case-lite
    ```
    脚本自动完成：
-   - 重复写入检测：若 caseId 已有 AI 节点则提醒并中止，请用户先在搬山平台清空用例后重试
+   - 首次写回前核对目标。脚本以追加方式写入，已有对应内容的用例走下文的同步流程。
    - 解析 markdown → 构建节点树 → 调用搬山 batchAddNode → testCaseDetail 验证
    
    agent 只需读取终端输出摘要并告知用户结果。
@@ -712,6 +714,10 @@ download_board_as_image(board_tokens=["token_1"], document_id=document_id, board
 
 脚本源码：[scripts/writeback.py](scripts/writeback.py)。零外部依赖，纯 Python 标准库。
 MCP 端点可通过环境变量 `BANSHAN_MCP_ENDPOINT` 覆盖。
+
+### 写回后的搬山同步
+
+用户说「从搬山同步」「把本地用例同步回搬山」或提到已在搬山手改时，跳到[同步操作指南](references/banshan-sync.md)，从现有 `full.md` 和 caseId 开始。首次写回后若已配置同步端点，运行 `case_sync.py bind` 验证并记录基线。收尾时提示用户，搬山上的手改完成后可说「从搬山同步这个用例」。再次提交已有用例时，先用 `case_sync.py check`，按摘要决定方向。
 
 ---
 

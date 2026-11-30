@@ -307,7 +307,9 @@ def max_scene_depth(tree: list[dict[str, Any]]) -> int:
 # Validation: 检测 full.md 中被解析器跳过或不合规的内容
 # ---------------------------------------------------------------------------
 
-def validate_full_md(text: str, parsed_tree: list[dict[str, Any]]) -> list[str]:
+def validate_full_md(
+    text: str, parsed_tree: list[dict[str, Any]], *, allow_empty_scenes: bool = False,
+) -> list[str]:
     """Compare raw markdown against parsed tree, return non-blocking warnings.
 
     Structural violations (混搭 / 断层 / 重复编号) are returned as errors by
@@ -345,7 +347,7 @@ def validate_full_md(text: str, parsed_tree: list[dict[str, Any]]) -> list[str]:
     for n, _ in iter_nodes(parsed_tree):
         kind = _kind(n)
         title = n["data"]["text"][:30]
-        if kind == "场景" and not n.get("children"):
+        if kind == "场景" and not n.get("children") and not allow_empty_scenes:
             warnings.append(f"场景「{title}」下没有任何子场景或测试点")
         if kind == "测试点":
             if not any(_kind(c) == "执行步骤" for c in n.get("children", [])):
@@ -488,7 +490,9 @@ def strip_internal_keys(tree: list[dict[str, Any]]) -> list[dict[str, Any]]:
 # Banshan MCP client (JSON-RPC 2.0 over HTTP)
 # ---------------------------------------------------------------------------
 
-def mcp_call(method_name: str, arguments: dict[str, Any], req_id: int = 1) -> dict[str, Any]:
+def mcp_call(
+    method_name: str, arguments: dict[str, Any], req_id: int = 1, *, endpoint: str | None = None,
+) -> dict[str, Any]:
     """Call a Banshan MCP tool via JSON-RPC 2.0."""
     payload = {
         "jsonrpc": "2.0",
@@ -501,7 +505,7 @@ def mcp_call(method_name: str, arguments: dict[str, Any], req_id: int = 1) -> di
     }
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
-        MCP_ENDPOINT,
+        endpoint if endpoint is not None else MCP_ENDPOINT,
         data=data,
         headers={"Content-Type": "application/json"},
         method="POST",
