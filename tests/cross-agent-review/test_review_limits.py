@@ -2356,6 +2356,67 @@ class CommonHardeningTests(unittest.TestCase):
             self.assertIn("key-[REDACTED]", parsed)
             self.assertEqual(["tup-[REDACTED]", ["list-[REDACTED]"]], parsed["key-[REDACTED]"])
 
+    def test_r3_short_proxy_password_preserves_valid_uuid_and_fixed_protocol_fields(self) -> None:
+        # 1) Short 1-char proxy password 'a' MUST NOT falsely flag a valid UUID as sensitive.
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxyuser:a@proxy.example.com:8080"}):
+            sens_a = common._known_sensitive_values("/nonexistent/settings.json", None)
+        self.assertFalse(common._is_sensitive_session_id(_AGY_UUID, sens_a))
+        # Meanwhile exact or embedded UUID in sensitive_values MUST still be flagged.
+        self.assertTrue(common._is_sensitive_session_id(_AGY_UUID.upper(), [_AGY_UUID.lower()]))
+        self.assertTrue(common._is_sensitive_session_id(_AGY_UUID, [f"tok-{_AGY_UUID.upper()}"]))
+
+        # 2) Short proxy password 'in' MUST NOT corrupt fixed progress events or fixed diagnostics keys/enums,
+        #    while still redacting free-form values, custom keys, and tuple elements.
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxyuser:in@proxy.example.com:8080"}):
+            sens_in = common._known_sensitive_values("/nonexistent/settings.json", None)
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            common.emit_review_progress(
+                gate_id="gate-r3",
+                artifact_key="art-r3",
+                attempt=1,
+                event="init",
+                elapsed_seconds=0.5,
+                step_count=1,
+                last_step_type="tool",
+                last_step_state="ACTIVE",
+                last_tool_name="fetch-in-secret",
+                session_id=_AGY_UUID,
+                sensitive_values=sens_in,
+            )
+        ev = json.loads(stderr_buf.getvalue().strip())
+        self.assertEqual("init", ev["event"])
+        self.assertEqual("tool", ev["last_step_type"])
+        self.assertEqual("ACTIVE", ev["last_step_state"])
+        self.assertEqual(_AGY_UUID, ev["session_id"])
+        self.assertEqual("fetch-[REDACTED]-secret", ev["last_tool_name"])
+
+        with tempfile.TemporaryDirectory() as directory:
+            hpath = common.fail_closed(
+                str(Path(directory) / "handoffs"),
+                "gate-r3-diag",
+                "timeout",
+                "timed out",
+                "Req.",
+                sensitive_values=sens_in,
+                reviewer="Antigravity",
+                diagnostics={
+                    "phase": "in_progress",
+                    "init_received": True,
+                    "last_event_type": "init",
+                    "last_tool_name": "fetch-in-secret",
+                    "custom-in-key": ("val-in",),
+                },
+            )
+            text = Path(hpath).read_text(encoding="utf-8")
+            parsed = json.loads(text.split("```json\n", 1)[1].split("\n```", 1)[0])
+            self.assertEqual("in_progress", parsed["phase"])
+            self.assertTrue(parsed["init_received"])
+            self.assertEqual("init", parsed["last_event_type"])
+            self.assertEqual("fetch-[REDACTED]-secret", parsed["last_tool_name"])
+            self.assertIn("custom-[REDACTED]-key", parsed)
+            self.assertEqual(["val-[REDACTED]"], parsed["custom-[REDACTED]-key"])
+
 
 _AGY_VALID_HELP = """Usage of agy:
   --add-dir                       Add a directory to the workspace (repeatable)

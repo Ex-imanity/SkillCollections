@@ -42,6 +42,7 @@ from .common import (
     DEFAULT_SETTINGS_PATH,
     MODEL_FLAG,
     ReviewResult,
+    _FIXED_DIAGNOSTICS_ENUMS,
     _is_sensitive_session_id,
     _known_sensitive_values,
     _redact_sensitive_text,
@@ -635,9 +636,16 @@ def _build_failure_diagnostics(
     }:
         interrupted = True
 
-    def _safe_label(val: object) -> Optional[str]:
+    def _safe_label(val: object, field: Optional[str] = None) -> Optional[str]:
         if isinstance(val, str) and val.strip():
-            return _redact_and_truncate(val.strip(), sensitive_values, 80)
+            trimmed = val.strip()
+            if (
+                field is not None
+                and field in _FIXED_DIAGNOSTICS_ENUMS
+                and trimmed in _FIXED_DIAGNOSTICS_ENUMS[field]
+            ):
+                return trimmed
+            return _redact_and_truncate(trimmed, sensitive_values, 80)
         return None
 
     elapsed_val = _finite_nonneg_seconds(elapsed_seconds)
@@ -669,10 +677,10 @@ def _build_failure_diagnostics(
         "init_received": init_received,
         "step_update_count": step_update_count,
         "result_received": result_received,
-        "last_event_type": _safe_label(last_event_type),
+        "last_event_type": _safe_label(last_event_type, "last_event_type"),
         "last_step_index": _strict_nonneg_int(last_step_index),
-        "last_step_type": _safe_label(last_step_type),
-        "last_step_state": _safe_label(last_step_state),
+        "last_step_type": _safe_label(last_step_type, "last_step_type"),
+        "last_step_state": _safe_label(last_step_state, "last_step_state"),
         "last_tool_name": _safe_label(last_tool_name),
         "elapsed_seconds": elapsed_val,
         "seconds_since_last_event": since_last,

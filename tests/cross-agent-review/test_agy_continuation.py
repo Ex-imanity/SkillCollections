@@ -2010,6 +2010,119 @@ class AgyContinuationTests(unittest.TestCase):
         self.assertEqual("upstream", parsed_err["reason"])
         self.assertIn("line1\u2028line2", parsed_err["short_error"])
 
+    @unittest.skipUnless(os.name == "posix", "POSIX Unix socket stderr backpressure & short proxy password regression")
+    def test_r3_unix_socket_oversized_progress_and_short_proxy_password_sessions(self) -> None:
+        import socket
+
+        # 1) Unread Unix socket stderr + 256 KiB progress record MUST NOT block 0.35s timeout.
+        bin_dir = self.root / "r3-bin"
+        bin_dir.mkdir()
+        fake_home = self.root / "r3-home"
+        fake_home.mkdir()
+        repo_dir = self.root / "r3-repo"
+        repo_dir.mkdir()
+        art = repo_dir / "target.py"
+        art.write_text("x = 1\n", encoding="utf-8")
+
+        fake_agy = bin_dir / "agy"
+        fake_agy.write_text(
+            "#!" + sys.executable + "\n"
+            "import json, pathlib, sys, time\n"
+            "args = sys.argv[1:]\n"
+            "if '--help' in args:\n"
+            "    print('Usage of agy:')\n"
+            "    print('  --add-dir  Add dir')\n"
+            "    print('  --conversation  Resume')\n"
+            "    print('  --dangerously-skip-permissions  Auto')\n"
+            "    print('  --disable-slash-commands  Disable')\n"
+            "    print('  --input-format  Input (text, stream-json)')\n"
+            "    print('  --output-format  Output (text, json, stream-json)')\n"
+            "    sys.exit(0)\n"
+            "sys.stdin.readline()\n"
+            f"sid = '{SESSION}'\n"
+            "db = pathlib.Path.home() / '.gemini' / 'antigravity-cli' / 'conversations' / (sid + '.db')\n"
+            "db.parent.mkdir(parents=True, exist_ok=True)\n"
+            "db.write_bytes(b'SQLite format 3\\x00fake')\n"
+            "print(json.dumps({'event': 'init', 'conversation_id': sid}), flush=True)\n"
+            "print(json.dumps({'event': 'step_update', 'step_update': {'step_index': 1, 'state': 'ACTIVE', 'step_type': 'tool', 'tool_name': 'X' * (256 * 1024)}}), flush=True)\n"
+            "time.sleep(10)\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+        req = self.root / "r3-req.md"
+        req.write_text("Review target.py.", encoding="utf-8")
+        env = {
+            **os.environ,
+            "HOME": str(fake_home),
+            "PYTHONPATH": str(SKILL_DIR),
+            "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
+        }
+        parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        proc = None
+        try:
+            t0 = time.monotonic()
+            proc = subprocess.Popen(
+                [
+                    sys.executable, "-B", "-m", "scripts.to_agy",
+                    "--request-file", str(req),
+                    "--cd", str(repo_dir),
+                    "--handoff-dir", str(self.root / "r3-handoffs"),
+                    "--marker-path", str(self.root / "r3-rounds.json"),
+                    "--gate-id", "gate-r3-sock",
+                    "--artifact-key", "art-r3-sock",
+                    "--cost-log", str(self.root / "r3-cost.jsonl"),
+                    "--output", str(self.root / "r3-review.md"),
+                    "--settings", str(self.root / "absent"),
+                    "--artifact-path", "target.py",
+                    "--timeout-seconds", "0.35",
+                ],
+                cwd=str(SKILL_DIR),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=child_sock,
+            )
+            child_sock.close()
+            # Deliberately DO NOT read parent_sock while waiting!
+            rc = proc.wait(timeout=1.5)
+            elapsed = time.monotonic() - t0
+            stdout_bytes = proc.stdout.read() if proc.stdout else b""
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            if proc is not None and proc.stdout:
+                proc.stdout.close()
+            child_sock.close()
+            parent_sock.close()
+
+        self.assertEqual(1, rc)
+        self.assertLess(elapsed, 1.3)
+        payload = json.loads(stdout_bytes.decode("utf-8"))
+        self.assertEqual("timeout", payload["status"])
+        self.assertTrue(payload["resumable"])
+
+        # 2) Short 1-char proxy password 'a' MUST NOT break valid review success or resumable timeout.
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxyuser:a@proxy.example.com:8080"}):
+            ok_res = self.call(
+                gate_id="gate-r3-short-ok",
+                artifact_key="art-r3-short-ok",
+                runner=lambda argv, **kw: subprocess.CompletedProcess(
+                    argv, 0, _init_line(SESSION) + _result_line(SESSION), b""
+                ),
+            )
+            to_res = self.call(
+                gate_id="gate-r3-short-to",
+                artifact_key="art-r3-short-to",
+                runner=lambda argv, **kw: (_ for _ in ()).throw(
+                    subprocess.TimeoutExpired(argv, kw["timeout"], output=_init_line(SESSION), stderr=b"")
+                ),
+            )
+        self.assertEqual("success", ok_res.status)
+        self.assertEqual(SESSION, ok_res.envelope["session_id"])
+        self.assertEqual("timeout", to_res.status)
+        self.assertTrue(to_res.envelope["resumable"])
+        self.assertEqual(SESSION, to_res.envelope["session_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -501,28 +501,40 @@ def _known_sensitive_values(settings_path: str, explicit_env: Optional[dict]) ->
 def _is_sensitive_session_id(
     session_id: Optional[str], sensitive_values: Optional[list] = None
 ) -> bool:
-    """Return True if session_id matches any sensitive value (case-insensitively for UUIDs)."""
+    """Return True if session_id itself is a sensitive value or secret pattern.
+
+    For UUIDs, compares canonical UUID identity (case-insensitive, or embedded
+    in a longer secret) rather than arbitrary short substrings so short proxy
+    passwords like ``"a"`` cannot falsely reject legitimate conversation UUIDs.
+    """
     if not isinstance(session_id, str) or not session_id:
         return False
-    if _redact_sensitive_text(session_id, sensitive_values) != session_id:
+    if any(pattern.search(session_id) for pattern, _ in _SECRET_PATTERNS):
         return True
     try:
         target_uuid = UUID(session_id.strip())
     except (ValueError, TypeError, AttributeError):
+        target_uuid = None
+    if target_uuid is not None:
+        canonical = str(target_uuid)
+        compact = target_uuid.hex
+        for secret in sensitive_values or []:
+            if not isinstance(secret, str) or not secret:
+                continue
+            lowered = secret.lower()
+            if canonical in lowered or compact in lowered:
+                return True
+            try:
+                if UUID(secret.strip()) == target_uuid:
+                    return True
+            except (ValueError, TypeError, AttributeError):
+                continue
         return False
-    canonical = str(target_uuid)
-    compact = target_uuid.hex
     for secret in sensitive_values or []:
         if not isinstance(secret, str) or not secret:
             continue
-        lowered = secret.lower()
-        if canonical in lowered or compact in lowered:
+        if secret == session_id or (len(secret) >= 6 and secret in session_id):
             return True
-        try:
-            if UUID(secret.strip()) == target_uuid:
-                return True
-        except (ValueError, TypeError, AttributeError):
-            continue
     return False
 
 
@@ -568,8 +580,42 @@ def emit_review_started(
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True), file=sys.stderr, flush=True)
 
 
+_FIXED_PROGRESS_EVENTS = frozenset({"init", "step_update", "heartbeat", "result"})
+_FIXED_DIAGNOSTICS_KEYS = frozenset(
+    {
+        "phase",
+        "init_received",
+        "step_update_count",
+        "result_received",
+        "last_event_type",
+        "last_step_index",
+        "last_step_type",
+        "last_step_state",
+        "last_tool_name",
+        "elapsed_seconds",
+        "seconds_since_last_event",
+        "interrupted",
+        "finished_reason",
+        "agy_error",
+        "agy_log_path",
+        "status",
+        "reason",
+        "retryable",
+        "short_error",
+    }
+)
+_FIXED_DIAGNOSTICS_ENUMS = {
+    "phase": frozenset({"before_init", "waiting_first_step", "in_progress", "after_terminal_result"}),
+    "last_event_type": frozenset({"init", "step_update", "result"}),
+    "last_step_state": frozenset(
+        {"ACTIVE", "DONE", "PENDING", "WAITING", "ERROR", "CANCELED", "INTERRUPTED"}
+    ),
+    "last_step_type": frozenset({"tool", "agent_response", "thinking", "user_message"}),
+}
+
+
 def _try_nonblocking_posix_fd_write(stream: Any, payload_bytes: bytes) -> bool:
-    """Best-effort non-blocking POSIX fd write (drops cleanly on full pipe/socket).
+    """Best-effort kernel non-blocking POSIX fd write (drops cleanly on full/oversized pipe or socket).
 
     Returns True when ``stream`` is backed by a real POSIX file descriptor and
     handled (written or dropped), or False when caller should use ``stream.write``.
@@ -598,16 +644,17 @@ def _try_nonblocking_posix_fd_write(stream: Any, payload_bytes: bytes) -> bool:
                 return True
             offset += written
         return True
-    if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
-        pipe_buf = 512
+    max_atomic = 4096
+    if stat.S_ISFIFO(mode):
+        max_atomic = 512
         try:
             conf_val = os.pathconf(fd, "PC_PIPE_BUF")
             if isinstance(conf_val, int) and conf_val >= 512:
-                pipe_buf = conf_val
+                max_atomic = conf_val
         except (OSError, ValueError, AttributeError):
             pass
-        if stat.S_ISFIFO(mode) and len(payload_bytes) > pipe_buf:
-            return True
+    if len(payload_bytes) > max_atomic:
+        return True
     try:
         _, writable, _ = select.select([], [fd], [], 0.0)
     except (OSError, ValueError):
@@ -615,9 +662,21 @@ def _try_nonblocking_posix_fd_write(stream: Any, payload_bytes: bytes) -> bool:
     if not writable:
         return True
     try:
+        was_blocking = os.get_blocking(fd)
+    except OSError:
+        return True
+    try:
+        if was_blocking:
+            os.set_blocking(fd, False)
         os.write(fd, payload_bytes)
     except OSError:
         pass
+    finally:
+        if was_blocking:
+            try:
+                os.set_blocking(fd, True)
+            except OSError:
+                pass
     return True
 
 
@@ -643,27 +702,44 @@ def emit_review_progress(
     Shared contract for reviewer adapters (`to_agy`, and future adoption by
     `to_codex`/`to_claude`/`to_grok`) so callers can distinguish startup stalls
     (`step_count == 0`) from active tool execution or model reasoning.
-    When ``nonblocking=True`` on POSIX real file descriptors (e.g. pipes), writes
-    directly via readiness-checked ``os.write`` and drops if the pipe is full so
-    stderr backpressure never blocks the caller or process shutdown.
+    When ``nonblocking=True`` on POSIX real non-regular file descriptors (pipes,
+    sockets, char devices), enforces a bounded single-write cap plus kernel
+    ``O_NONBLOCK`` ``os.write`` and drops cleanly if full or oversized so stderr
+    backpressure never blocks the caller or process shutdown.
     """
     try:
         elapsed = float(elapsed_seconds)
     except (TypeError, ValueError, OverflowError):
         elapsed = None
+    event_str = str(event)
+    safe_event = (
+        event_str
+        if event_str in _FIXED_PROGRESS_EVENTS
+        else _redact_sensitive_text(event_str, sensitive_values)
+    )
     payload: dict = {
         "status": "review_progress",
         "gate_id": _redact_sensitive_text(str(gate_id), sensitive_values),
         "artifact_key": _redact_sensitive_text(str(artifact_key), sensitive_values),
         "attempt": attempt,
-        "event": _redact_sensitive_text(str(event), sensitive_values),
+        "event": safe_event,
         "elapsed_seconds": round(elapsed, 3) if elapsed is not None and math.isfinite(elapsed) else None,
         "step_count": int(step_count),
     }
     if last_step_type:
-        payload["last_step_type"] = _redact_sensitive_text(str(last_step_type), sensitive_values)
+        lst = str(last_step_type)
+        payload["last_step_type"] = (
+            lst
+            if lst in _FIXED_DIAGNOSTICS_ENUMS["last_step_type"]
+            else _redact_sensitive_text(lst, sensitive_values)
+        )
     if last_step_state:
-        payload["last_step_state"] = _redact_sensitive_text(str(last_step_state), sensitive_values)
+        lss = str(last_step_state)
+        payload["last_step_state"] = (
+            lss
+            if lss in _FIXED_DIAGNOSTICS_ENUMS["last_step_state"]
+            else _redact_sensitive_text(lss, sensitive_values)
+        )
     if last_tool_name:
         payload["last_tool_name"] = _redact_sensitive_text(str(last_tool_name), sensitive_values)
     if session_id:
@@ -712,21 +788,53 @@ def _normalize_cost_usd(value: object) -> Optional[float]:
 
 
 def _redact_value(
-    value: Any, sensitive_values: Optional[list] = None, *, redact_keys: bool = False
+    value: Any,
+    sensitive_values: Optional[list] = None,
+    *,
+    redact_keys: bool = False,
+    preserved_keys: Optional[frozenset] = None,
+    preserved_field_enums: Optional[dict] = None,
 ) -> Any:
     if isinstance(value, str):
         return _redact_sensitive_text(value, sensitive_values)
     if isinstance(value, float) and not math.isfinite(value):
         return None
     if isinstance(value, dict):
-        return {
-            (_redact_sensitive_text(k, sensitive_values) if (redact_keys and isinstance(k, str)) else k): _redact_value(
-                v, sensitive_values, redact_keys=redact_keys
-            )
-            for k, v in value.items()
-        }
+        result = {}
+        for k, v in value.items():
+            if redact_keys and isinstance(k, str) and not (preserved_keys and k in preserved_keys):
+                new_k = _redact_sensitive_text(k, sensitive_values)
+            else:
+                new_k = k
+            if (
+                isinstance(v, str)
+                and preserved_field_enums
+                and isinstance(k, str)
+                and k in preserved_field_enums
+                and v in preserved_field_enums[k]
+            ):
+                new_v: Any = v
+            else:
+                new_v = _redact_value(
+                    v,
+                    sensitive_values,
+                    redact_keys=redact_keys,
+                    preserved_keys=preserved_keys,
+                    preserved_field_enums=preserved_field_enums,
+                )
+            result[new_k] = new_v
+        return result
     if isinstance(value, (list, tuple)):
-        return [_redact_value(item, sensitive_values, redact_keys=redact_keys) for item in value]
+        return [
+            _redact_value(
+                item,
+                sensitive_values,
+                redact_keys=redact_keys,
+                preserved_keys=preserved_keys,
+                preserved_field_enums=preserved_field_enums,
+            )
+            for item in value
+        ]
     return value
 
 
@@ -773,7 +881,13 @@ def fail_closed(
     diag_section = ""
     if isinstance(diagnostics, dict) and diagnostics:
         try:
-            safe_diag = _redact_value(diagnostics, sensitive_values, redact_keys=True)
+            safe_diag = _redact_value(
+                diagnostics,
+                sensitive_values,
+                redact_keys=True,
+                preserved_keys=_FIXED_DIAGNOSTICS_KEYS,
+                preserved_field_enums=_FIXED_DIAGNOSTICS_ENUMS,
+            )
             diag_json = json.dumps(
                 safe_diag,
                 ensure_ascii=True,
