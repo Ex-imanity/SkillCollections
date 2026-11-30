@@ -1350,6 +1350,246 @@ class AgyContinuationTests(unittest.TestCase):
         self.assertNotIn("review_started", third.stderr)
         self.assertEqual({"attempts": 1, "successes": 1}, self.counts())
 
+    @unittest.skipUnless(os.name == "posix", "POSIX real-subprocess stream progress regression")
+    def test_live_stream_emits_redacted_progress_and_heartbeat_without_polluting_stdout(self) -> None:
+        secret = "AIzaSyLiveProgressSecret000111222"
+        script = self.root / "stream_progress_child.py"
+        script.write_text(
+            "import json, sys, time\n"
+            "sys.stdin.read()\n"
+            f"print(json.dumps({{'event': 'init', 'conversation_id': '{SESSION}'}}), flush=True)\n"
+            "time.sleep(0.22)\n"
+            "print(json.dumps({'event': 'step_update', 'step_update': {'step_index': 1, 'state': 'ACTIVE', 'step_type': 'tool', 'tool_name': 'read_file'}}), flush=True)\n"
+            "print(json.dumps({'event': 'step_update', 'step_update': {'step_index': 1, 'state': 'DONE', 'step_type': 'tool', 'tool_name': 'read_file'}}), flush=True)\n"
+            "for i in range(5):\n"
+            "    print(json.dumps({'event': 'step_update', 'step_update': {'step_index': 2, 'state': 'ACTIVE', 'step_type': 'agent_response', 'text_delta': f'chunk-{i}'}}), flush=True)\n"
+            "print(json.dumps({'event': 'step_update', 'step_update': {'step_index': 2, 'state': 'DONE', 'step_type': 'agent_response', 'text_delta': '\\n'}}), flush=True)\n"
+            f"print(json.dumps({{'event': 'result', 'result': {{'conversation_id': '{SESSION}', 'status': 'SUCCESS', 'response': 'APPROVE\\nClean.', 'usage': {{'input_tokens': 10, 'output_tokens': 5}}}}}}), flush=True)\n",
+            encoding="utf-8",
+        )
+        stderr_buf = io.StringIO()
+        out_path = self.root / "progress-review.md"
+        with mock.patch.dict(os.environ, {"GOOGLE_API_KEY": secret}), \
+                mock.patch.object(to_agy, "HEARTBEAT_INTERVAL_SECONDS", 0.08), \
+                mock.patch.object(to_agy.shutil, "which", return_value=sys.executable), \
+                mock.patch.object(to_agy, "build_agy_command", return_value=[sys.executable, str(script)]), \
+                contextlib.redirect_stderr(stderr_buf):
+            res = to_agy.agy_review_gate(
+                request_prompt="Review.",
+                cd=str(self.root),
+                handoff_dir=str(self.root / "handoffs"),
+                marker_path=str(self.root / "prog-rounds.json"),
+                gate_id=f"gate-prog-{secret}",
+                artifact_key="art-prog",
+                cost_log_path=str(self.root / "prog-cost.jsonl"),
+                output_path=str(out_path),
+                settings_path=str(self.root / "absent"),
+                timeout_seconds=5.0,
+                artifact_paths=[str(self.artifact)],
+                agy_home=str(self.agy_home),
+            )
+        self.assertEqual("success", res.status)
+        raw_stderr = stderr_buf.getvalue()
+        self.assertNotIn(secret, raw_stderr)
+        self.assertNotIn("chunk-0", raw_stderr)
+        events = [json.loads(line) for line in raw_stderr.splitlines() if line.strip()]
+        self.assertEqual("review_started", events[0]["status"])
+        progress = [e for e in events if e.get("status") == "review_progress"]
+        ev_names = [e["event"] for e in progress]
+        self.assertIn("init", ev_names)
+        self.assertIn("heartbeat", ev_names)
+        self.assertIn("step_update", ev_names)
+        self.assertIn("result", ev_names)
+        # Heartbeat during initial silence must report step_count == 0 (distinguishes startup/MCP stall).
+        hb_before_step = [e for e in progress if e["event"] == "heartbeat"][0]
+        self.assertEqual(0, hb_before_step["step_count"])
+        # Rapid identical ACTIVE text_delta chunks must be deduplicated (not 5 separate events).
+        active_resp_events = [
+            e for e in progress
+            if e["event"] == "step_update"
+            and e.get("last_step_type") == "agent_response"
+            and e.get("last_step_state") == "ACTIVE"
+        ]
+        self.assertEqual(1, len(active_resp_events))
+
+    def test_timeout_and_interrupted_handoffs_record_phase_diagnostics_and_log_file(self) -> None:
+        # 1) Timeout with init + 0 step_update -> phase="waiting_first_step" + agy_log_path recorded in handoff.
+        log_file_1 = self.root / "agy-r1.cli.log"
+        seen_argv: list[list[str]] = []
+
+        def timeout_no_steps(argv, **kwargs):
+            seen_argv.append(list(argv))
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output=_init_line(SESSION), stderr=b"")
+
+        res1 = self.call(runner=timeout_no_steps, log_file=str(log_file_1))
+        self.assertEqual("timeout", res1.status)
+        self.assertTrue(res1.envelope["resumable"])
+        self.assertIn(f"--log-file={os.path.realpath(str(log_file_1))}", seen_argv[-1])
+        diag1 = res1.envelope["diagnostics"]
+        self.assertEqual("waiting_first_step", diag1["phase"])
+        self.assertTrue(diag1["init_received"])
+        self.assertEqual(0, diag1["step_update_count"])
+        self.assertEqual(os.path.realpath(str(log_file_1)), diag1["agy_log_path"])
+        handoff1 = Path(res1.envelope["handoff_path"]).read_text(encoding="utf-8")
+        self.assertIn("## Execution diagnostics", handoff1)
+        self.assertIn("waiting_first_step", handoff1)
+        self.assertIn(os.path.realpath(str(log_file_1)), handoff1)
+
+        # Resume with a DIFFERENT --log-file MUST succeed (log_file is per-run, not continuation-bound).
+        self.history.parent.mkdir(parents=True, exist_ok=True)
+        self.history.write_bytes(b"SQLite format 3\x00dummy-session-data")
+        log_file_resume = self.root / "agy-r1-resume.cli.log"
+        step_bytes = (
+            _init_line(SESSION)
+            + (json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "tool", "tool_name": "read_file"}}) + "\n").encode()
+            + (json.dumps({"event": "step_update", "step_update": {"step_index": 2, "state": "ACTIVE", "step_type": "agent_response"}}) + "\n").encode()
+        )
+        res2 = self.call(
+            resume=True,
+            log_file=str(log_file_resume),
+            runner=lambda argv, **kw: (_ for _ in ()).throw(
+                subprocess.TimeoutExpired(argv, kw["timeout"], output=step_bytes, stderr=b"")
+            ),
+        )
+        self.assertEqual("timeout", res2.status)
+        diag2 = res2.envelope["diagnostics"]
+        self.assertEqual("in_progress", diag2["phase"])
+        self.assertEqual(2, diag2["step_update_count"])
+        self.assertEqual("agent_response", diag2["last_step_type"])
+        self.assertEqual("ACTIVE", diag2["last_step_state"])
+        self.assertEqual("read_file", diag2["last_tool_name"])
+
+        # 2) Interrupted + structured AGY_ERROR on stderr -> redacted diagnostics in envelope & handoff.
+        secret = "AIzaSyAgyErrSecret555666777"
+        err_result_bytes = _init_line(SESSION) + (
+            json.dumps({
+                "event": "result",
+                "result": {
+                    "conversation_id": SESSION,
+                    "status": "ERROR",
+                    "response": "",
+                    "error": "interrupted",
+                    "finished_reason": "print_timeout",
+                },
+            }) + "\n"
+        ).encode("utf-8")
+        err_stderr = (
+            f'AGY_ERROR: {{"short_error":"print timeout after 2m30s ({secret})",'
+            '"status":"DEADLINE_EXCEEDED","retryable":false,"reason":"print_timeout"}\n'
+        ).encode("utf-8")
+        secret_log_file = self.root / f"log-{secret}.log"
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": secret}):
+            res3 = self.call(
+                gate_id="gate-interrupted",
+                artifact_key="art-interrupted",
+                log_file=str(secret_log_file),
+                runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 1, err_result_bytes, err_stderr),
+            )
+        self.assertEqual("other_error", res3.status)
+        diag3 = res3.envelope["diagnostics"]
+        self.assertTrue(diag3["interrupted"])
+        self.assertEqual("print_timeout", diag3["finished_reason"])
+        self.assertEqual("DEADLINE_EXCEEDED", diag3["agy_error"]["status"])
+        self.assertEqual("print_timeout", diag3["agy_error"]["reason"])
+        self.assertIsNone(diag3["agy_log_path"])
+        handoff3 = Path(res3.envelope["handoff_path"]).read_text(encoding="utf-8")
+        self.assertNotIn(secret, handoff3)
+        self.assertIn("print_timeout", handoff3)
+
+        # 3) Invalid --log-file (leading '-') fails closed as setup_failure before reserving attempt.
+        bad_log = self.call(gate_id="gate-bad-log", artifact_key="art-bad-log", log_file="-bad.log")
+        self.assertEqual("setup_failure", bad_log.status)
+
+        # 4) --log-file rejected if conclusive `agy --help` omits --log-file; empty stdout timeout -> phase="before_init".
+        no_log_help = mock.MagicMock(
+            return_value=subprocess.CompletedProcess(
+                ["agy", "--help"],
+                0,
+                (
+                    b"Usage of agy:\n"
+                    b"  --add-dir  Add dir\n"
+                    b"  --conversation  Resume by ID\n"
+                    b"  --dangerously-skip-permissions  Auto approve\n"
+                    b"  --disable-slash-commands  Disable slash\n"
+                    b"  --input-format  Input (text, stream-json)\n"
+                    b"  --output-format  Output (text, json, stream-json)\n"
+                ),
+                b"",
+            )
+        )
+        missing_flag_res = self.call(
+            gate_id="gate-no-log-flag",
+            artifact_key="art-no-log-flag",
+            log_file=str(self.root / "unsupported.log"),
+            help_runner=no_log_help,
+        )
+        self.assertEqual("setup_failure", missing_flag_res.status)
+        self.assertIn("--log-file", missing_flag_res.envelope["detail"])
+
+        before_init_res = self.call(
+            gate_id="gate-before-init",
+            artifact_key="art-before-init",
+            runner=lambda argv, **kw: (_ for _ in ()).throw(
+                subprocess.TimeoutExpired(argv, kw["timeout"], output=b"", stderr=b"")
+            ),
+        )
+        self.assertEqual("provenance_failure", before_init_res.status)
+        self.assertEqual("before_init", before_init_res.envelope["diagnostics"]["phase"])
+        self.assertFalse(before_init_res.envelope["diagnostics"]["init_received"])
+
+    def test_windows_heartbeat_emits_during_long_wait(self) -> None:
+        class WindowsOS:
+            name = "nt"
+            def __getattr__(self, name):
+                return getattr(os, name)
+
+        class DonePipe:
+            def __init__(self, payload: bytes = b""):
+                self._buf = payload
+            def read(self, _n=-1):
+                out, self._buf = self._buf, b""
+                return out
+            def close(self):
+                pass
+
+        class OkStdin:
+            def write(self, data):
+                return len(data)
+            def close(self):
+                pass
+
+        wait_calls = {"n": 0}
+        def slow_wait(timeout=None):
+            wait_calls["n"] += 1
+            if wait_calls["n"] < 3:
+                time.sleep(0.06)
+                raise subprocess.TimeoutExpired(["agy"], timeout)
+            return 0
+
+        proc = mock.MagicMock()
+        proc.pid = 777788
+        proc.returncode = 0
+        proc.stdin = OkStdin()
+        proc.stdout = DonePipe(_init_line(SESSION) + _result_line(SESSION))
+        proc.stderr = DonePipe(b"")
+        proc.wait.side_effect = slow_wait
+
+        ticks = {"n": 0}
+        with mock.patch.object(to_agy, "os", WindowsOS()), \
+                mock.patch.object(to_agy, "HEARTBEAT_INTERVAL_SECONDS", 0.05), \
+                mock.patch.object(to_agy.subprocess, "Popen", return_value=proc):
+            completed = to_agy._run_agy_subprocess(
+                ["agy"],
+                env=None,
+                input=b"{}\n",
+                capture_output=True,
+                text=False,
+                timeout=1.0,
+                on_tick=lambda: ticks.__setitem__("n", ticks["n"] + 1),
+            )
+        self.assertEqual(0, completed.returncode)
+        self.assertGreaterEqual(ticks["n"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

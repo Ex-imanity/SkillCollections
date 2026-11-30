@@ -42,6 +42,7 @@ from .common import (
     _known_sensitive_values,
     _redact_sensitive_text,
     build_reviewer_prompt,
+    emit_review_progress,
     gate_failure_result as _gate_failure_result,
     has_review_verdict,
     run_review_gate,
@@ -51,6 +52,10 @@ from .common import (
 _REVIEWER_NAME = "Antigravity"
 POST_EXIT_DRAIN_SECONDS = 5.0
 CLEANUP_TIMEOUT_SECONDS = 5.0
+HEARTBEAT_INTERVAL_SECONDS = 30.0
+PROGRESS_MIN_INTERVAL_SECONDS = 15.0
+_MAX_PROGRESS_LINE_BYTES = 2 * 1024 * 1024
+_AGY_ERROR_PREFIX = "AGY_ERROR:"
 
 _AGY_SENSITIVE_ENV_KEYS = (
     "GEMINI_API_KEY",
@@ -210,12 +215,25 @@ def _validate_uuid(value: object) -> Optional[str]:
     return text
 
 
+def _validate_log_file_path(log_file: Optional[str], working_dir: Optional[str] = None) -> Optional[str]:
+    if log_file is None:
+        return None
+    if not isinstance(log_file, str) or not log_file.strip():
+        raise ValueError("log_file must be a non-empty path")
+    trimmed = log_file.strip()
+    if trimmed.startswith("-") or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in trimmed):
+        raise ValueError("log_file must not start with '-' or contain ASCII control characters")
+    candidate = trimmed if (os.path.isabs(trimmed) or not working_dir) else os.path.join(working_dir, trimmed)
+    return os.path.realpath(candidate)
+
+
 def build_agy_command(
     agy_executable: str = "agy",
     add_dirs: Optional[list] = None,
     model: Optional[str] = None,
     session_id: Optional[str] = None,
     resume: bool = False,
+    log_file: Optional[str] = None,
 ) -> list:
     """Assemble the unattended full-access `agy` stream-json argv.
 
@@ -241,6 +259,9 @@ def build_agy_command(
     requested_model = validate_requested_model(model)
     if requested_model is not None:
         argv.append(f"--model={requested_model}")
+    if log_file is not None:
+        safe_log = _validate_log_file_path(log_file)
+        argv.append(f"--log-file={safe_log}")
     if resume:
         valid_id = _validate_uuid(session_id)
         if valid_id is None:
@@ -341,6 +362,12 @@ def parse_agy_stream(raw_stdout: Any, *, allow_trailing_truncation: bool = False
     malformed_events = 0
     observed_events: list = []
     drift_hints: set = set()
+    step_update_count = 0
+    last_event_type: Optional[str] = None
+    last_step_index: Optional[int] = None
+    last_step_type: Optional[str] = None
+    last_step_state: Optional[str] = None
+    last_tool_name: Optional[str] = None
 
     last_pos = len(segments) - 1
     for idx, (line_bytes, terminated) in enumerate(segments):
@@ -378,6 +405,7 @@ def parse_agy_stream(raw_stdout: Any, *, allow_trailing_truncation: bool = False
         alt_type = obj.get("type")
         if isinstance(ev_name, str) and ev_name:
             observed_events.append(ev_name)
+            last_event_type = ev_name
             label = ev_name
         else:
             malformed_events += 1
@@ -397,6 +425,22 @@ def parse_agy_stream(raw_stdout: Any, *, allow_trailing_truncation: bool = False
                 valid_init_ids.append(conv_id)
             else:
                 malformed_events += 1
+        elif ev_name == "step_update":
+            step_update_count += 1
+            su = obj.get("step_update")
+            if isinstance(su, dict):
+                s_idx = _strict_nonneg_int(su.get("step_index"))
+                if s_idx is not None:
+                    last_step_index = s_idx
+                s_type = su.get("step_type")
+                if isinstance(s_type, str) and s_type.strip():
+                    last_step_type = s_type.strip()
+                s_state = su.get("state")
+                if isinstance(s_state, str) and s_state.strip():
+                    last_step_state = s_state.strip()
+                s_tool = su.get("tool_name")
+                if isinstance(s_tool, str) and s_tool.strip():
+                    last_tool_name = s_tool.strip()
         elif ev_name == "result":
             total_result_events += 1
             if result_index is None:
@@ -422,6 +466,12 @@ def parse_agy_stream(raw_stdout: Any, *, allow_trailing_truncation: bool = False
         "malformed_events": malformed_events,
         "observed_events": observed_events,
         "drift_hints": sorted(drift_hints),
+        "step_update_count": step_update_count,
+        "last_event_type": last_event_type,
+        "last_step_index": last_step_index,
+        "last_step_type": last_step_type,
+        "last_step_state": last_step_state,
+        "last_tool_name": last_tool_name,
     }
 
 
@@ -450,6 +500,331 @@ def _safe_stdout_path(path: object, sensitive_values: Optional[list]) -> Optiona
     if _redact_sensitive_text(path, sensitive_values) != path:
         return None
     return path
+
+
+def _extract_agy_error(
+    stderr_text: str, sensitive_values: Optional[list] = None
+) -> Optional[dict]:
+    """Parse the last structured `AGY_ERROR: {...}` JSON line from stderr."""
+    if not isinstance(stderr_text, str) or not stderr_text:
+        return None
+    for raw_line in reversed(stderr_text.splitlines()):
+        line = raw_line.strip()
+        if not line.startswith(_AGY_ERROR_PREFIX):
+            continue
+        payload_text = line[len(_AGY_ERROR_PREFIX) :].strip()
+        if not payload_text:
+            continue
+        try:
+            obj = json.loads(payload_text)
+        except (ValueError, TypeError, RecursionError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        extracted: dict = {}
+        for key, limit in (("status", 80), ("reason", 80), ("short_error", 200)):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                extracted[key] = _redact_and_truncate(val.strip(), sensitive_values, limit)
+        retryable = obj.get("retryable")
+        if isinstance(retryable, bool):
+            extracted["retryable"] = retryable
+        if extracted:
+            return extracted
+    return None
+
+
+def _build_failure_diagnostics(
+    parsed: Optional[dict],
+    *,
+    stderr_text: str = "",
+    elapsed_seconds: float = 0.0,
+    tracker_snapshot: Optional[dict] = None,
+    log_file: Optional[str] = None,
+    sensitive_values: Optional[list] = None,
+    result_payload: Optional[dict] = None,
+) -> dict:
+    """Build redacted, machine-readable failure diagnostics for handoffs and envelopes."""
+    snap = tracker_snapshot if isinstance(tracker_snapshot, dict) else {}
+    if isinstance(parsed, dict):
+        init_received = bool(parsed.get("total_init_events", 0) > 0)
+        step_update_count = int(parsed.get("step_update_count", 0))
+        result_received = bool(
+            parsed.get("total_result_events", 0) > 0 or parsed.get("unterminated_result_event")
+        )
+        last_event_type = parsed.get("last_event_type")
+        last_step_index = parsed.get("last_step_index")
+        last_step_type = parsed.get("last_step_type")
+        last_step_state = parsed.get("last_step_state")
+        last_tool_name = parsed.get("last_tool_name")
+        if result_payload is None:
+            if parsed.get("results"):
+                result_payload = parsed["results"][-1]
+            elif parsed.get("unterminated_results"):
+                result_payload = parsed["unterminated_results"][-1]
+    else:
+        init_received = bool(snap.get("init_received", False))
+        step_update_count = int(snap.get("step_update_count", 0))
+        result_received = bool(snap.get("result_received", False))
+        last_event_type = snap.get("last_event_type")
+        last_step_index = snap.get("last_step_index")
+        last_step_type = snap.get("last_step_type")
+        last_step_state = snap.get("last_step_state")
+        last_tool_name = snap.get("last_tool_name")
+
+    if result_received:
+        phase = "after_terminal_result"
+    elif step_update_count > 0:
+        phase = "in_progress"
+    elif init_received:
+        phase = "waiting_first_step"
+    else:
+        phase = "before_init"
+
+    finished_reason: Optional[str] = None
+    if isinstance(result_payload, dict):
+        raw_fr = result_payload.get("finished_reason")
+        if isinstance(raw_fr, str) and raw_fr.strip():
+            finished_reason = _redact_and_truncate(raw_fr.strip(), sensitive_values, 80)
+
+    agy_error = _extract_agy_error(stderr_text, sensitive_values)
+
+    interrupted = False
+    if isinstance(result_payload, dict):
+        res_status = result_payload.get("status")
+        res_error = result_payload.get("error")
+        if res_status in {"INTERRUPTED", "CANCELED"}:
+            interrupted = True
+        elif isinstance(res_error, str) and "interrupted" in res_error.lower():
+            interrupted = True
+        elif isinstance(finished_reason, str) and finished_reason.lower() in {
+            "interrupted",
+            "canceled",
+            "print_timeout",
+        }:
+            interrupted = True
+    if isinstance(agy_error, dict) and str(agy_error.get("reason") or "").lower() in {
+        "interrupted",
+        "canceled",
+        "print_timeout",
+    }:
+        interrupted = True
+
+    def _safe_label(val: object) -> Optional[str]:
+        if isinstance(val, str) and val.strip():
+            return _redact_and_truncate(val.strip(), sensitive_values, 80)
+        return None
+
+    elapsed_val = (
+        round(max(0.0, float(elapsed_seconds)), 3)
+        if isinstance(elapsed_seconds, (int, float))
+        and not isinstance(elapsed_seconds, bool)
+        and math.isfinite(float(elapsed_seconds))
+        else None
+    )
+    since_last = snap.get("seconds_since_last_event")
+    if not (
+        isinstance(since_last, (int, float))
+        and not isinstance(since_last, bool)
+        and math.isfinite(float(since_last))
+    ):
+        since_last = None
+    else:
+        since_last = round(max(0.0, float(since_last)), 3)
+
+    return {
+        "phase": phase,
+        "init_received": init_received,
+        "step_update_count": step_update_count,
+        "result_received": result_received,
+        "last_event_type": _safe_label(last_event_type),
+        "last_step_index": _strict_nonneg_int(last_step_index),
+        "last_step_type": _safe_label(last_step_type),
+        "last_step_state": _safe_label(last_step_state),
+        "last_tool_name": _safe_label(last_tool_name),
+        "elapsed_seconds": elapsed_val,
+        "seconds_since_last_event": since_last,
+        "interrupted": interrupted,
+        "finished_reason": finished_reason,
+        "agy_error": agy_error,
+        "agy_log_path": _safe_stdout_path(log_file, sensitive_values),
+    }
+
+
+class _AgyProgressTracker:
+    """Thread-safe incremental NDJSON observer emitting redacted stderr progress."""
+
+    def __init__(
+        self,
+        *,
+        gate_id: str,
+        artifact_key: str,
+        attempt: int,
+        sensitive_values: Optional[list] = None,
+        continuation_index: Optional[int] = None,
+        start_monotonic: Optional[float] = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._gate_id = gate_id
+        self._artifact_key = artifact_key
+        self._attempt = attempt
+        self._sensitive_values = sensitive_values
+        self._continuation_index = continuation_index
+        now = time.monotonic() if start_monotonic is None else float(start_monotonic)
+        self._start_monotonic = now
+        self._last_emit_monotonic = now
+        self._last_event_monotonic: Optional[float] = None
+        self._buf = bytearray()
+        self._discarding_oversized_line = False
+        self._init_received = False
+        self._result_received = False
+        self._session_id: Optional[str] = None
+        self._step_update_count = 0
+        self._last_event_type: Optional[str] = None
+        self._last_step_index: Optional[int] = None
+        self._last_step_type: Optional[str] = None
+        self._last_step_state: Optional[str] = None
+        self._last_tool_name: Optional[str] = None
+        self._last_step_sig: Optional[tuple] = None
+        self._last_step_emit_monotonic: float = 0.0
+
+    def _emit_locked(self, event: str, now: float) -> None:
+        self._last_emit_monotonic = now
+        try:
+            emit_review_progress(
+                self._gate_id,
+                self._artifact_key,
+                self._attempt,
+                event=event,
+                elapsed_seconds=max(0.0, now - self._start_monotonic),
+                step_count=self._step_update_count,
+                last_step_type=self._last_step_type,
+                last_step_state=self._last_step_state,
+                last_tool_name=self._last_tool_name,
+                session_id=self._session_id,
+                sensitive_values=self._sensitive_values,
+                continuation_index=self._continuation_index,
+            )
+        except Exception:
+            pass
+
+    def feed_chunk(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        with self._lock:
+            completed_lines: list = []
+            pos = 0
+            total = len(chunk)
+            while pos < total:
+                nl = chunk.find(b"\n", pos)
+                if nl == -1:
+                    rem = chunk[pos:]
+                    if not self._discarding_oversized_line:
+                        if len(self._buf) + len(rem) > _MAX_PROGRESS_LINE_BYTES:
+                            self._buf.clear()
+                            self._discarding_oversized_line = True
+                        else:
+                            self._buf.extend(rem)
+                    break
+                piece = chunk[pos:nl]
+                pos = nl + 1
+                if self._discarding_oversized_line:
+                    self._discarding_oversized_line = False
+                    self._buf.clear()
+                    continue
+                if len(self._buf) + len(piece) > _MAX_PROGRESS_LINE_BYTES:
+                    self._buf.clear()
+                    continue
+                self._buf.extend(piece)
+                completed_lines.append(bytes(self._buf))
+                self._buf.clear()
+
+            for line_bytes in completed_lines:
+                if line_bytes.endswith(b"\r"):
+                    line_bytes = line_bytes[:-1]
+                if not line_bytes.strip():
+                    continue
+                try:
+                    obj = json.loads(line_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                ev_name = obj.get("event")
+                if not isinstance(ev_name, str) or not ev_name:
+                    continue
+                now = time.monotonic()
+                self._last_event_monotonic = now
+                self._last_event_type = ev_name
+                if ev_name == "init":
+                    self._init_received = True
+                    conv_id = _validate_uuid(obj.get("conversation_id"))
+                    if conv_id is not None and not _is_sensitive_id(conv_id, self._sensitive_values):
+                        self._session_id = conv_id
+                    self._emit_locked("init", now)
+                elif ev_name == "step_update":
+                    self._step_update_count += 1
+                    su = obj.get("step_update")
+                    s_idx: Optional[int] = None
+                    s_type: Optional[str] = None
+                    s_state: Optional[str] = None
+                    s_tool: Optional[str] = None
+                    if isinstance(su, dict):
+                        s_idx = _strict_nonneg_int(su.get("step_index"))
+                        if s_idx is not None:
+                            self._last_step_index = s_idx
+                        raw_type = su.get("step_type")
+                        if isinstance(raw_type, str) and raw_type.strip():
+                            s_type = raw_type.strip()
+                            self._last_step_type = s_type
+                        raw_state = su.get("state")
+                        if isinstance(raw_state, str) and raw_state.strip():
+                            s_state = raw_state.strip()
+                            self._last_step_state = s_state
+                        raw_tool = su.get("tool_name")
+                        if isinstance(raw_tool, str) and raw_tool.strip():
+                            s_tool = raw_tool.strip()
+                            self._last_tool_name = s_tool
+                    sig = (s_idx, s_type, s_state, s_tool)
+                    if (
+                        sig != self._last_step_sig
+                        or (now - self._last_step_emit_monotonic) >= PROGRESS_MIN_INTERVAL_SECONDS
+                    ):
+                        self._last_step_sig = sig
+                        self._last_step_emit_monotonic = now
+                        self._emit_locked("step_update", now)
+                elif ev_name == "result":
+                    self._result_received = True
+                    self._emit_locked("result", now)
+
+    def maybe_heartbeat(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            interval = float(HEARTBEAT_INTERVAL_SECONDS)
+            if not math.isfinite(interval) or interval <= 0:
+                return
+            if (now - self._last_emit_monotonic) >= interval:
+                self._emit_locked("heartbeat", now)
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            now = time.monotonic()
+            since_last = (
+                round(max(0.0, now - self._last_event_monotonic), 3)
+                if self._last_event_monotonic is not None
+                else None
+            )
+            return {
+                "init_received": self._init_received,
+                "result_received": self._result_received,
+                "step_update_count": self._step_update_count,
+                "last_event_type": self._last_event_type,
+                "last_step_index": self._last_step_index,
+                "last_step_type": self._last_step_type,
+                "last_step_state": self._last_step_state,
+                "last_tool_name": self._last_tool_name,
+                "seconds_since_last_event": since_last,
+            }
 
 
 def _classify_terminal_result_failure(
@@ -634,6 +1009,8 @@ def _run_agy_subprocess_posix(
     input_bytes: bytes,
     timeout: float,
     cwd: Optional[str],
+    on_stdout_chunk: Optional[Callable[[bytes], None]] = None,
+    on_tick: Optional[Callable[[], None]] = None,
 ):
     sel = selectors.DefaultSelector()
     process = None
@@ -732,8 +1109,18 @@ def _run_agy_subprocess_posix(
                         open_readers.discard(tag)
                     elif tag == "stdout":
                         stdout_chunks.append(chunk)
+                        if on_stdout_chunk is not None:
+                            try:
+                                on_stdout_chunk(chunk)
+                            except Exception:
+                                pass
                     else:
                         stderr_chunks.append(chunk)
+            if exit_time is None and on_tick is not None:
+                try:
+                    on_tick()
+                except Exception:
+                    pass
 
         if exit_time is None and process.poll() is not None:
             exit_time = time.monotonic()
@@ -850,6 +1237,8 @@ def _run_agy_subprocess_windows(
     input_bytes: bytes,
     timeout: float,
     cwd: Optional[str],
+    on_stdout_chunk: Optional[Callable[[bytes], None]] = None,
+    on_tick: Optional[Callable[[], None]] = None,
 ):
     process = subprocess.Popen(
         argv,
@@ -900,6 +1289,11 @@ def _run_agy_subprocess_windows(
                 if not chunk:
                     break
                 sink.append(chunk)
+                if tag == "stdout" and on_stdout_chunk is not None:
+                    try:
+                        on_stdout_chunk(chunk)
+                    except Exception:
+                        pass
         except OSError as exc:
             read_errors.append(f"{tag}: {exc}")
 
@@ -954,7 +1348,28 @@ def _run_agy_subprocess_windows(
         for thread in (writer, out_reader, err_reader):
             thread.start()
             started_threads.append(thread)
-        process.wait(timeout=timeout)
+        if on_tick is None:
+            process.wait(timeout=timeout)
+        else:
+            overall_deadline = time.monotonic() + float(timeout)
+            while True:
+                rem = overall_deadline - time.monotonic()
+                if rem <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                slice_cap = float(HEARTBEAT_INTERVAL_SECONDS)
+                if not math.isfinite(slice_cap) or slice_cap <= 0:
+                    slice_cap = rem
+                wait_slice = min(rem, slice_cap)
+                try:
+                    process.wait(timeout=wait_slice)
+                    break
+                except subprocess.TimeoutExpired:
+                    if wait_slice >= rem or time.monotonic() >= overall_deadline:
+                        raise
+                    try:
+                        on_tick()
+                    except Exception:
+                        pass
     except subprocess.TimeoutExpired:
         cleanup_ok = _terminate_bounded()
         drain_deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
@@ -1024,16 +1439,33 @@ def _run_agy_subprocess(
     text: bool,
     timeout: float,
     cwd: Optional[str] = None,
+    on_stdout_chunk: Optional[Callable[[bytes], None]] = None,
+    on_tick: Optional[Callable[[], None]] = None,
 ):
     """Strictly bounded subprocess runner for `agy` (never holds marker lock unboundedly)."""
     input_bytes = _to_utf8_bytes(input)
     if os.name == "posix":
         return _run_agy_subprocess_posix(
-            argv, env=env, input_bytes=input_bytes, timeout=timeout, cwd=cwd
+            argv,
+            env=env,
+            input_bytes=input_bytes,
+            timeout=timeout,
+            cwd=cwd,
+            on_stdout_chunk=on_stdout_chunk,
+            on_tick=on_tick,
         )
     return _run_agy_subprocess_windows(
-        argv, env=env, input_bytes=input_bytes, timeout=timeout, cwd=cwd
+        argv,
+        env=env,
+        input_bytes=input_bytes,
+        timeout=timeout,
+        cwd=cwd,
+        on_stdout_chunk=on_stdout_chunk,
+        on_tick=on_tick,
     )
+
+
+_REAL_RUN_AGY_SUBPROCESS = _run_agy_subprocess
 
 
 def run_agy_review(
@@ -1045,21 +1477,54 @@ def run_agy_review(
     prompt: Optional[str] = None,
     cwd: Optional[str] = None,
     sensitive_values: Optional[list] = None,
+    log_file: Optional[str] = None,
+    progress_context: Optional[dict] = None,
 ) -> ReviewResult:
     """Invoke `agy` stream-json headless mode and classify the result."""
     encoded_input = encode_agy_prompt(prompt or "")
     invoke_runner = _run_agy_subprocess if runner is None else runner
+    start_monotonic = time.monotonic()
+    tracker: Optional[_AgyProgressTracker] = None
+    if isinstance(progress_context, dict):
+        tracker = _AgyProgressTracker(
+            gate_id=str(progress_context.get("gate_id") or ""),
+            artifact_key=str(progress_context.get("artifact_key") or ""),
+            attempt=int(progress_context.get("attempt") or 1),
+            sensitive_values=progress_context.get("sensitive_values", sensitive_values),
+            continuation_index=progress_context.get("continuation_index"),
+            start_monotonic=start_monotonic,
+        )
+
+    def _diag(
+        parsed_obj: Optional[dict],
+        stderr_str: str = "",
+        result_obj: Optional[dict] = None,
+    ) -> dict:
+        return _build_failure_diagnostics(
+            parsed_obj,
+            stderr_text=stderr_str,
+            elapsed_seconds=time.monotonic() - start_monotonic,
+            tracker_snapshot=tracker.snapshot() if tracker is not None else None,
+            log_file=log_file,
+            sensitive_values=sensitive_values,
+            result_payload=result_obj,
+        )
+
+    run_kwargs: dict = {
+        "env": env,
+        "input": encoded_input,
+        "capture_output": True,
+        "text": False,
+        "timeout": timeout_seconds,
+    }
+    if cwd is not None:
+        run_kwargs["cwd"] = cwd
+    if tracker is not None and invoke_runner is _REAL_RUN_AGY_SUBPROCESS:
+        run_kwargs["on_stdout_chunk"] = tracker.feed_chunk
+        run_kwargs["on_tick"] = tracker.maybe_heartbeat
 
     try:
-        completed = invoke_runner(
-            argv,
-            env=env,
-            input=encoded_input,
-            capture_output=True,
-            text=False,
-            timeout=timeout_seconds,
-            **({"cwd": cwd} if cwd is not None else {}),
-        )
+        completed = invoke_runner(argv, **run_kwargs)
     except subprocess.TimeoutExpired as exc:
         partial_out = getattr(exc, "stdout", None)
         if partial_out is None:
@@ -1080,6 +1545,7 @@ def run_agy_review(
                             "error_type": "TimeoutExpired",
                             "total_cost_usd": None,
                             "detail": "agy emitted a terminal result before timing out; process did not exit cleanly",
+                            "diagnostics": _diag(parsed, partial_err, last_res),
                         },
                         1,
                     )
@@ -1093,6 +1559,7 @@ def run_agy_review(
                         "error_type": "TimeoutExpired",
                         "total_cost_usd": None,
                         "detail": fail_detail,
+                        "diagnostics": _diag(parsed, partial_err, last_res),
                     },
                     1,
                 )
@@ -1103,6 +1570,7 @@ def run_agy_review(
                     "error_type": "TimeoutExpired",
                     "total_cost_usd": None,
                     "detail": _provenance_failure_detail(parsed, "malformed terminal result before timeout"),
+                    "diagnostics": _diag(parsed, partial_err),
                 },
                 1,
             )
@@ -1121,6 +1589,7 @@ def run_agy_review(
                             "error_type": "TimeoutExpired",
                             "total_cost_usd": None,
                             "detail": fail_detail,
+                            "diagnostics": _diag(parsed, partial_err, last_unterm),
                         },
                         1,
                     )
@@ -1133,6 +1602,7 @@ def run_agy_review(
                     "detail": _provenance_failure_detail(
                         parsed, "unterminated terminal result before timeout"
                     ),
+                    "diagnostics": _diag(parsed, partial_err),
                 },
                 1,
             )
@@ -1151,6 +1621,7 @@ def run_agy_review(
                     "detail": _provenance_failure_detail(
                         parsed, "invalid or duplicate init/stream lines before timeout"
                     ),
+                    "diagnostics": _diag(parsed, partial_err),
                 },
                 1,
             )
@@ -1170,6 +1641,7 @@ def run_agy_review(
                     "observed_session_id": None,
                     "total_cost_usd": None,
                     "detail": "Antigravity conversation_id matches a known sensitive value; refusing to adopt session identity",
+                    "diagnostics": _diag(parsed, partial_err),
                 },
                 1,
             )
@@ -1182,6 +1654,7 @@ def run_agy_review(
                 "observed_session_id": observed_id,
                 "total_cost_usd": None,
                 "detail": "review subprocess timed out; no completed review",
+                "diagnostics": _diag(parsed, partial_err),
             },
             1,
         )
@@ -1193,6 +1666,7 @@ def run_agy_review(
                 "error_type": type(exc).__name__,
                 "detail": _redact_and_truncate(str(exc), sensitive_values, 200),
                 "total_cost_usd": None,
+                "diagnostics": _diag(None),
             },
             exit_code=1,
         )
@@ -1221,6 +1695,7 @@ def run_agy_review(
                     "detail": _redact_and_truncate(raw_detail, sensitive_values, 200),
                     "session_id": None,
                     "total_cost_usd": None,
+                    "diagnostics": _diag(parsed, stderr_text, last_result),
                 },
                 exit_code if exit_code != 0 else 1,
             )
@@ -1241,6 +1716,7 @@ def run_agy_review(
                 "session_id": err_session_id,
                 "status": result_status if isinstance(result_status, str) else None,
                 "total_cost_usd": None,
+                "diagnostics": _diag(parsed, stderr_text, last_result),
             },
             exit_code if exit_code != 0 else 1,
         )
@@ -1257,6 +1733,7 @@ def run_agy_review(
                 ),
                 "session_id": None,
                 "total_cost_usd": None,
+                "diagnostics": _diag(parsed, stderr_text),
             },
             exit_code,
         )
@@ -1274,6 +1751,7 @@ def run_agy_review(
                 "detail": _provenance_failure_detail(parsed, "unparseable or malformed NDJSON event on exit 0"),
                 "session_id": None,
                 "total_cost_usd": None,
+                "diagnostics": _diag(parsed, stderr_text),
             },
             1,
         )
@@ -1296,6 +1774,7 @@ def run_agy_review(
                 ),
                 "session_id": None,
                 "total_cost_usd": None,
+                "diagnostics": _diag(parsed, stderr_text),
             },
             1,
         )
@@ -1310,6 +1789,7 @@ def run_agy_review(
                 "session_id": None,
                 "observed_session_id": None,
                 "total_cost_usd": None,
+                "diagnostics": _diag(parsed, stderr_text),
             },
             1,
         )
@@ -1323,6 +1803,7 @@ def run_agy_review(
                 "detail": _provenance_failure_detail(parsed, "init/result conversation_id missing or mismatched"),
                 "session_id": None,
                 "total_cost_usd": None,
+                "diagnostics": _diag(parsed, stderr_text, result_payload),
             },
             1,
         )
@@ -1336,6 +1817,7 @@ def run_agy_review(
                 "detail": _provenance_failure_detail(parsed, "missing strict non-negative usage input_tokens/output_tokens"),
                 "session_id": init_id,
                 "total_cost_usd": None,
+                "diagnostics": _diag(parsed, stderr_text, result_payload),
             },
             1,
         )
@@ -1350,6 +1832,7 @@ def run_agy_review(
                 "session_id": init_id,
                 "usage": usage,
                 "total_cost_usd": None,
+                "diagnostics": _diag(parsed, stderr_text, result_payload),
             },
             1,
         )
@@ -1362,6 +1845,7 @@ def run_agy_review(
                 "session_id": init_id,
                 "usage": usage,
                 "total_cost_usd": None,
+                "diagnostics": _diag(parsed, stderr_text, result_payload),
             },
             1,
         )
@@ -1427,6 +1911,7 @@ def agy_review_gate(
     resume: bool = False,
     artifact_paths: Optional[list] = None,
     agy_home: Optional[str] = None,
+    log_file: Optional[str] = None,
 ) -> ReviewResult:
     """End-to-end single Antigravity reviewer gate (any primary -> Antigravity)."""
     sensitive_values = _agy_sensitive_values(settings_path, explicit_env)
@@ -1441,6 +1926,7 @@ def agy_review_gate(
         if not math.isfinite(timeout_float) or timeout_float <= 0:
             raise ValueError("timeout_seconds must be finite and positive")
         working_dir, resolved_add_dirs = _canonicalize_directories(cd, add_dirs)
+        resolved_log_file = _validate_log_file_path(log_file, working_dir)
     except ValueError as exc:
         return gate_failure_result(
             handoff_dir,
@@ -1472,6 +1958,8 @@ def agy_review_gate(
                 missing_flags.append(MODEL_FLAG)
             if resolved_add_dirs and "--add-dir" not in probed["flags"]:
                 missing_flags.append("--add-dir")
+            if resolved_log_file is not None and "--log-file" not in probed["flags"]:
+                missing_flags.append("--log-file")
             if missing_flags:
                 return gate_failure_result(
                     handoff_dir,
@@ -1523,6 +2011,7 @@ def agy_review_gate(
             model=requested_model,
             session_id=continuation.session_id if resume else None,
             resume=resume,
+            log_file=resolved_log_file,
         )
         child_env = dict(os.environ)
         if explicit_env:
@@ -1537,6 +2026,13 @@ def agy_review_gate(
 
     def invoke(state: object) -> ReviewResult:
         payload = state if isinstance(state, dict) else {}
+        progress_context = {
+            "gate_id": gate_id,
+            "artifact_key": artifact_key,
+            "attempt": continuation.data.get("attempt") or 1,
+            "continuation_index": continuation.data.get("continuation") if continuation.resume else None,
+            "sensitive_values": sensitive_values,
+        }
         return run_agy_review(
             list(payload.get("argv") or []),
             runner=runner,
@@ -1545,6 +2041,8 @@ def agy_review_gate(
             prompt=payload.get("prompt"),
             cwd=working_dir,
             sensitive_values=sensitive_values,
+            log_file=resolved_log_file,
+            progress_context=progress_context,
         )
 
     return run_review_gate(
@@ -1583,6 +2081,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout-seconds", type=float, default=600)
     parser.add_argument("--model")
     parser.add_argument(
+        "--log-file",
+        default=None,
+        help="Optional per-run CLI diagnostic log path passed to `agy --log-file=...`",
+    )
+    parser.add_argument(
         "--resume",
         action="store_true",
         help="Continue this gate's recorded timeout in its original conversation; requires --artifact-path",
@@ -1618,6 +2121,7 @@ def main(argv: Optional[list] = None) -> int:
         help_runner=_run_agy_help_probe,
         resume=args.resume,
         artifact_paths=args.artifact_paths,
+        log_file=args.log_file,
     )
     raw_session_id = result.envelope.get("session_id")
     valid_session_id = _validate_uuid(raw_session_id)

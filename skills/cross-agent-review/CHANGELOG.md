@@ -11,6 +11,12 @@
 
 规则：不是每个 commit 都要升版本，但每次升版本必须在此留下条目。
 
+## 2.5.1 - 2026-11-30
+
+- `scripts/common.py` 新增共享 stderr 进展事件契约 `emit_review_progress(...)`（`status="review_progress"`，支持 `init` / `step_update` / `heartbeat` / `result`，严格脱敏且 `allow_nan=False`，供 `to_agy` 率先启用及 `to_codex`/`to_claude`/`to_grok` 后续复用），同时扩展 `fail_closed(...)` / `gate_failure_result(...)` 在失败 handoff 中可选输出脱敏 `## Execution diagnostics` JSON 块（缺省保持原有格式不变）。
+- `scripts/to_agy.py` 增量解析 `stream-json` stdout（不改变最终 stdout 单行 JSON 契约）：实时向 stderr 输出脱敏 `review_progress` 事件（对高频重复 `text_delta` `step_update` 去重节流，且绝不输出模型正文），并在静默等待期间每 30 秒输出 `heartbeat`（POSIX 非阻塞循环 + Windows 分片等待），便于调用方区分启动/MCP 阻塞（`step_count=0`）与正常工具调用或深度思考（`step_count>0`）。
+- `scripts/to_agy.py` 所有非成功结果与 fail-closed handoff 均记录结构化失败诊断（`phase`: `before_init` / `waiting_first_step` / `in_progress` / `after_terminal_result`、`step_update_count`、`last_step_*`、`last_tool_name`、`elapsed_seconds`、`seconds_since_last_event`、`interrupted`、`finished_reason`、`agy_error`（解析 stderr `AGY_ERROR:` JSON）及 `agy_log_path`），并新增可选、按次生效（不绑定续跑指纹）的 `--log-file <path>` 透传参数与 `--help` 预检。
+
 ## 2.5.0 - 2026-11-27
 
 - 新增第四方 reviewer 桥 `scripts/to_agy.py`（任意 primary → Antigravity CLI `agy`），打通 Codex / ClaudeCode / Antigravity / Grok 四方双向互审；支持 `--cd` + 可重复 `--add-dir` 多仓范围与可选 `--model`。

@@ -482,6 +482,56 @@ def emit_review_started(
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True), file=sys.stderr, flush=True)
 
 
+def emit_review_progress(
+    gate_id: str,
+    artifact_key: str,
+    attempt: int,
+    *,
+    event: str,
+    elapsed_seconds: float,
+    step_count: int = 0,
+    last_step_type: Optional[str] = None,
+    last_step_state: Optional[str] = None,
+    last_tool_name: Optional[str] = None,
+    session_id: Optional[str] = None,
+    sensitive_values: Optional[list] = None,
+    continuation_index: Optional[int] = None,
+) -> None:
+    """Emit a redacted stderr progress event without changing stdout.
+
+    Shared contract for reviewer adapters (`to_agy`, and future adoption by
+    `to_codex`/`to_claude`/`to_grok`) so callers can distinguish startup stalls
+    (`step_count == 0`) from active tool execution or model reasoning.
+    """
+    try:
+        elapsed = float(elapsed_seconds)
+    except (TypeError, ValueError, OverflowError):
+        elapsed = None
+    payload: dict = {
+        "status": "review_progress",
+        "gate_id": _redact_sensitive_text(str(gate_id), sensitive_values),
+        "artifact_key": _redact_sensitive_text(str(artifact_key), sensitive_values),
+        "attempt": attempt,
+        "event": _redact_sensitive_text(str(event), sensitive_values),
+        "elapsed_seconds": round(elapsed, 3) if elapsed is not None and math.isfinite(elapsed) else None,
+        "step_count": int(step_count),
+    }
+    if last_step_type:
+        payload["last_step_type"] = _redact_sensitive_text(str(last_step_type), sensitive_values)
+    if last_step_state:
+        payload["last_step_state"] = _redact_sensitive_text(str(last_step_state), sensitive_values)
+    if last_tool_name:
+        payload["last_tool_name"] = _redact_sensitive_text(str(last_tool_name), sensitive_values)
+    if session_id:
+        sid = str(session_id)
+        if _redact_sensitive_text(sid, sensitive_values) == sid:
+            payload["session_id"] = sid
+    if continuation_index is not None:
+        payload["resumed"] = True
+        payload["continuation"] = continuation_index
+    print(json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False), file=sys.stderr, flush=True)
+
+
 def _safe_gate_id(gate_id: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9._-]+", "-", gate_id).strip("-.")
     return safe or "review-gate"
@@ -533,6 +583,7 @@ def fail_closed(
     sensitive_values: Optional[list] = None,
     reviewer: str = "reviewer",
     resumable: Optional[bool] = None,
+    diagnostics: Optional[dict] = None,
 ) -> str:
     """Write a durable handoff instead of fabricating a reviewer response.
 
@@ -563,6 +614,11 @@ def fail_closed(
         f"A human should continue this review interactively on the {safe_reviewer} route "
         "(handoff), then hand the verdict back to the primary."
     )
+    diag_section = ""
+    if isinstance(diagnostics, dict) and diagnostics:
+        safe_diag = _redact_value(diagnostics, sensitive_values)
+        diag_json = json.dumps(safe_diag, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
+        diag_section = f"## Execution diagnostics\n\n```json\n{diag_json}\n```\n\n"
     body = (
         f"# Cross-Agent Review Handoff — {safe_gate_heading}\n\n"
         f"Status: **{status}** (fail-closed)\n\n"
@@ -570,6 +626,7 @@ def fail_closed(
         f"The {safe_reviewer} adapter could not obtain a verified reviewer "
         "envelope, so it did NOT fabricate a review and did NOT change auth "
         f"state. {next_step}\n\n"
+        f"{diag_section}"
         "## Original review request (verbatim)\n\n"
         f"{safe_request}\n"
     )
@@ -591,6 +648,8 @@ def gate_failure_result(
     """Return a structured failure and make a best effort to persist handoff."""
     failure_envelope = dict(envelope or {})
     failure_envelope["detail"] = detail
+    raw_diag = failure_envelope.get("diagnostics")
+    diagnostics = raw_diag if isinstance(raw_diag, dict) and raw_diag else None
     try:
         failure_envelope["handoff_path"] = fail_closed(
             handoff_dir,
@@ -601,6 +660,7 @@ def gate_failure_result(
             sensitive_values,
             reviewer=reviewer,
             resumable=resumable,
+            diagnostics=diagnostics,
         )
     except (OSError, ValueError) as exc:
         failure_envelope["handoff_path"] = None

@@ -2183,6 +2183,68 @@ class CommonHardeningTests(unittest.TestCase):
             self.assertEqual("setup_failure", to_res.status)
             self.assertTrue(Path(to_res.envelope["handoff_path"]).is_file())
 
+    def test_emit_review_progress_and_handoff_diagnostics_redaction(self) -> None:
+        secret_id = "11111111-2222-4333-8444-555555555555"
+        secret_tok = "AIzaSyProgressSecretToken987654321"
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            common.emit_review_progress(
+                gate_id=f"gate-{secret_tok}",
+                artifact_key=f"art-{secret_tok}",
+                attempt=1,
+                event="step_update",
+                elapsed_seconds=12.3456,
+                step_count=3,
+                last_step_type="tool",
+                last_step_state="ACTIVE",
+                last_tool_name=f"run-{secret_tok}",
+                session_id=secret_id,
+                sensitive_values=[secret_tok, secret_id],
+                continuation_index=1,
+            )
+        raw_stderr = stderr_buf.getvalue()
+        self.assertNotIn(secret_tok, raw_stderr)
+        self.assertNotIn(secret_id, raw_stderr)
+        ev = json.loads(raw_stderr.strip())
+        self.assertEqual("review_progress", ev["status"])
+        self.assertEqual("step_update", ev["event"])
+        self.assertEqual(3, ev["step_count"])
+        self.assertEqual(12.346, ev["elapsed_seconds"])
+        self.assertNotIn("session_id", ev)
+        self.assertTrue(ev["resumed"])
+        self.assertEqual(1, ev["continuation"])
+
+        with tempfile.TemporaryDirectory() as directory:
+            handoff_dir = Path(directory) / "handoffs"
+            res = common.gate_failure_result(
+                str(handoff_dir),
+                "gate-diag",
+                "timeout",
+                "review subprocess timed out",
+                "Review request.",
+                sensitive_values=[secret_tok],
+                envelope={
+                    "diagnostics": {
+                        "phase": "waiting_first_step",
+                        "init_received": True,
+                        "step_update_count": 0,
+                        "note": f"leaked {secret_tok}",
+                    }
+                },
+                reviewer="Antigravity",
+                resumable=True,
+            )
+            text = Path(res.envelope["handoff_path"]).read_text(encoding="utf-8")
+            self.assertIn("## Execution diagnostics", text)
+            self.assertIn("waiting_first_step", text)
+            self.assertNotIn(secret_tok, text)
+
+            # Without diagnostics, fail_closed keeps exact legacy layout without Execution diagnostics header.
+            plain_path = common.fail_closed(
+                str(handoff_dir), "gate-plain", "other_error", "boom", "Req.", reviewer="Antigravity"
+            )
+            self.assertNotIn("## Execution diagnostics", Path(plain_path).read_text(encoding="utf-8"))
+
 
 _AGY_VALID_HELP = """Usage of agy:
   --add-dir                       Add a directory to the workspace (repeatable)
