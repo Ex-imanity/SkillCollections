@@ -2123,6 +2123,219 @@ class AgyContinuationTests(unittest.TestCase):
         self.assertTrue(to_res.envelope["resumable"])
         self.assertEqual(SESSION, to_res.envelope["session_id"])
 
+    @unittest.skipUnless(os.name == "posix", "POSIX R4 regression: short passwords, socket short writes, no-fileno pipe wrapper")
+    def test_r4_short_proxy_passwords_socket_short_write_and_nofileno_pipe_wrapper(self) -> None:
+        import socket
+
+        # 1) Short proxy password 'O' keeps APPROVE intact in persisted review.md;
+        #    short proxy password 'a' keeps CLI output_path/handoff_path/continuation_state_path non-null
+        #    and cost.jsonl session_id intact.
+        out_o = self.root / "review-o.md"
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxyuser:O@proxy.example.com:8080"}):
+            res_o = self.call(
+                gate_id="gate-r4-o",
+                artifact_key="art-r4-o",
+                output_path=str(out_o),
+                runner=lambda argv, **kw: subprocess.CompletedProcess(
+                    argv, 0, _init_line(SESSION) + _result_line(SESSION), b""
+                ),
+            )
+        self.assertEqual("success", res_o.status)
+        self.assertIn("APPROVE", out_o.read_text(encoding="utf-8"))
+
+        req_a = self.root / "req-a.md"
+        req_a.write_text("Review.", encoding="utf-8")
+        out_a = self.root / "private-var-review.md"
+        cost_a = self.root / "private-var-cost.jsonl"
+        stdout_a = io.StringIO()
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxyuser:a@proxy.example.com:8080"}), \
+                mock.patch.object(to_agy.shutil, "which", return_value="/opt/bin/agy"), \
+                mock.patch.object(to_agy, "_run_agy_help_probe", return_value=subprocess.CompletedProcess(["agy", "--help"], 1, b"", b"")), \
+                mock.patch.object(
+                    to_agy,
+                    "_run_agy_subprocess",
+                    side_effect=subprocess.TimeoutExpired(["agy"], 1.0, output=_init_line(SESSION), stderr=b""),
+                ), \
+                contextlib.redirect_stdout(stdout_a), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc_a = to_agy.main([
+                "--request-file", str(req_a),
+                "--cd", str(self.root),
+                "--handoff-dir", str(self.root / "var-handoffs"),
+                "--marker-path", str(self.root / "var-rounds.json"),
+                "--gate-id", "gate-r4-a",
+                "--artifact-key", "art-r4-a",
+                "--cost-log", str(cost_a),
+                "--output", str(out_a),
+                "--settings", str(self.root / "absent"),
+                "--artifact-path", str(self.artifact.name),
+                "--timeout-seconds", "1.0",
+            ])
+        self.assertEqual(1, rc_a)
+        payload_a = json.loads(stdout_a.getvalue())
+        self.assertEqual("timeout", payload_a["status"])
+        self.assertTrue(payload_a["resumable"])
+        self.assertIsNotNone(payload_a["handoff_path"])
+        self.assertIsNotNone(payload_a["continuation_state_path"])
+        cost_rec_a = json.loads(cost_a.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(SESSION, cost_rec_a["session_id"])
+
+        # 2) Short proxy password 'in' MUST NOT break interrupted=True detection for AGY_ERROR reason="interrupted".
+        err_stderr = b'AGY_ERROR: {"status":"CANCELLED","reason":"interrupted","retryable":false,"short_error":"interrupted by signal"}\n'
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxyuser:in@proxy.example.com:8080"}):
+            res_in = self.call(
+                gate_id="gate-r4-in",
+                artifact_key="art-r4-in",
+                runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 1, _init_line(SESSION), err_stderr),
+            )
+        self.assertTrue(res_in.envelope["diagnostics"]["interrupted"])
+
+        # 3) Unix socket short write (<4096 bytes) MUST NOT glue next JSON line onto a half-written frame.
+        parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        written_stream = bytearray()
+        real_os_write = os.write
+        short_calls = {"n": 0}
+
+        def short_write(fd, data):
+            if fd == child_sock.fileno():
+                short_calls["n"] += 1
+                if short_calls["n"] == 1:
+                    # Simulate short write of first 120 bytes only
+                    piece = bytes(data[:120])
+                    written_stream.extend(piece)
+                    return len(piece)
+                if short_calls["n"] == 2:
+                    # Simulate socket still full on next attempt
+                    raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+                piece = bytes(data)
+                written_stream.extend(piece)
+                return len(piece)
+            return real_os_write(fd, data)
+
+        import errno
+        child_file = child_sock.makefile("w", encoding="utf-8")
+        try:
+            with mock.patch.object(common.os, "write", side_effect=short_write), \
+                    mock.patch.object(to_agy, "HEARTBEAT_INTERVAL_SECONDS", 0.01), \
+                    contextlib.redirect_stderr(child_file):
+                tracker = to_agy._AgyProgressTracker(
+                    gate_id="gate-short-sock",
+                    artifact_key="art-short-sock",
+                    attempt=1,
+                    start_monotonic=0.0,
+                )
+                tracker.feed_chunk(
+                    (json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "T" * 300}}) + "\n").encode("utf-8")
+                )
+                # Next heartbeat hits EAGAIN while flushing remainder -> must NOT glue onto partial frame!
+                time.sleep(0.02)
+                tracker.maybe_heartbeat()
+                # Third write succeeds and finishes remainder cleanly, then subsequent event starts on a new line.
+                time.sleep(0.02)
+                tracker.maybe_heartbeat()
+                tracker.feed_chunk(_init_line(SESSION))
+                tracker.close()
+        finally:
+            child_file.close()
+            child_sock.close()
+            parent_sock.close()
+
+        lines = [ln for ln in written_stream.decode("utf-8").split("\n") if ln]
+        self.assertGreaterEqual(len(lines), 2)
+        for ln in lines:
+            json.loads(ln)  # Every single line MUST be valid JSON (no torn/glued frames)!
+
+        # 4) No-fileno wrapper around a real full POSIX stderr pipe MUST exit cleanly (no hang / no SIGABRT).
+        bin_dir = self.root / "r4-bin"
+        bin_dir.mkdir()
+        fake_home = self.root / "r4-home"
+        fake_home.mkdir()
+        repo_dir = self.root / "r4-repo"
+        repo_dir.mkdir()
+        art = repo_dir / "target.py"
+        art.write_text("x = 1\n", encoding="utf-8")
+        fake_agy = bin_dir / "agy"
+        fake_agy.write_text(
+            "#!" + sys.executable + "\n"
+            "import json, pathlib, sys, time\n"
+            "args = sys.argv[1:]\n"
+            "if '--help' in args:\n"
+            "    print('Usage of agy:')\n"
+            "    print('  --add-dir  Add dir')\n"
+            "    print('  --conversation  Resume')\n"
+            "    print('  --dangerously-skip-permissions  Auto')\n"
+            "    print('  --disable-slash-commands  Disable')\n"
+            "    print('  --input-format  Input (text, stream-json)')\n"
+            "    print('  --output-format  Output (text, json, stream-json)')\n"
+            "    sys.exit(0)\n"
+            "sys.stdin.readline()\n"
+            f"sid = '{SESSION}'\n"
+            "db = pathlib.Path.home() / '.gemini' / 'antigravity-cli' / 'conversations' / (sid + '.db')\n"
+            "db.parent.mkdir(parents=True, exist_ok=True)\n"
+            "db.write_bytes(b'SQLite format 3\\x00fake')\n"
+            "print(json.dumps({'event': 'init', 'conversation_id': sid}), flush=True)\n"
+            "for i in range(1, 500):\n"
+            "    print(json.dumps({'event': 'step_update', 'step_update': {'step_index': i, 'state': 'ACTIVE', 'step_type': 'tool', 'tool_name': f'tool_{i:04d}_' + 'a'*120}}), flush=True)\n"
+            "    if i % 10 == 0:\n"
+            "        time.sleep(0.005)\n"
+            "time.sleep(10)\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+        req_w = self.root / "r4-req.md"
+        req_w.write_text("Review target.py.", encoding="utf-8")
+        launcher = self.root / "r4-wrapper-launcher.py"
+        launcher.write_text(
+            "import sys\n"
+            "real_err = sys.stderr\n"
+            "class NoFilenoWrapper:\n"
+            "    def write(self, data): return real_err.write(data)\n"
+            "    def flush(self): return real_err.flush()\n"
+            "sys.stderr = NoFilenoWrapper()\n"
+            "from scripts import to_agy\n"
+            "raise SystemExit(to_agy.main(sys.argv[1:]))\n",
+            encoding="utf-8",
+        )
+        env_w = {
+            **os.environ,
+            "HOME": str(fake_home),
+            "PYTHONPATH": str(SKILL_DIR),
+            "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
+        }
+        proc_w = subprocess.Popen(
+            [
+                sys.executable, "-B", str(launcher),
+                "--request-file", str(req_w),
+                "--cd", str(repo_dir),
+                "--handoff-dir", str(self.root / "r4-handoffs"),
+                "--marker-path", str(self.root / "r4-rounds.json"),
+                "--gate-id", "gate-r4-wrap-pipe",
+                "--artifact-key", "art-r4-wrap-pipe",
+                "--cost-log", str(self.root / "r4-cost.jsonl"),
+                "--output", str(self.root / "r4-review.md"),
+                "--settings", str(self.root / "absent"),
+                "--artifact-path", "target.py",
+                "--timeout-seconds", "0.7",
+            ],
+            cwd=str(SKILL_DIR),
+            env=env_w,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            rc_w = proc_w.wait(timeout=2.5)
+            out_w = proc_w.stdout.read() if proc_w.stdout else b""
+        finally:
+            if proc_w.poll() is None:
+                proc_w.kill()
+                proc_w.wait(timeout=2.0)
+            if proc_w.stdout:
+                proc_w.stdout.close()
+            if proc_w.stderr:
+                proc_w.stderr.close()
+        self.assertEqual(1, rc_w, f"expected clean rc=1 (not SIGABRT/hang), got {rc_w}")
+        self.assertEqual("timeout", json.loads(out_w.decode("utf-8"))["status"])
+
 
 if __name__ == "__main__":
     unittest.main()

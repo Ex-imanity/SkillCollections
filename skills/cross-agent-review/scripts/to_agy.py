@@ -43,9 +43,11 @@ from .common import (
     MODEL_FLAG,
     ReviewResult,
     _FIXED_DIAGNOSTICS_ENUMS,
+    _find_underlying_posix_fd,
     _is_sensitive_session_id,
     _known_sensitive_values,
     _redact_sensitive_text,
+    _try_nonblocking_posix_fd_write,
     build_reviewer_prompt,
     emit_review_progress,
     gate_failure_result as _gate_failure_result,
@@ -526,10 +528,8 @@ def _safe_stdout_path(path: object, sensitive_values: Optional[list]) -> Optiona
     return path
 
 
-def _extract_agy_error(
-    stderr_text: str, sensitive_values: Optional[list] = None
-) -> Optional[dict]:
-    """Parse the last structured `AGY_ERROR: {...}` JSON line using strict LF framing."""
+def _extract_agy_error_raw(stderr_text: str) -> Optional[dict]:
+    """Return raw scalar fields from the last `AGY_ERROR: {...}` line using strict LF framing."""
     if not isinstance(stderr_text, str) or not stderr_text:
         return None
     for raw_line in reversed(stderr_text.split("\n")):
@@ -548,16 +548,33 @@ def _extract_agy_error(
         if not isinstance(obj, dict):
             continue
         extracted: dict = {}
-        for key, limit in (("status", 80), ("reason", 80), ("short_error", 200)):
+        for key in ("status", "reason", "short_error"):
             val = obj.get(key)
             if isinstance(val, str) and val.strip():
-                extracted[key] = _redact_and_truncate(val.strip(), sensitive_values, limit)
+                extracted[key] = val.strip()
         retryable = obj.get("retryable")
         if isinstance(retryable, bool):
             extracted["retryable"] = retryable
         if extracted:
             return extracted
     return None
+
+
+def _extract_agy_error(
+    stderr_text: str, sensitive_values: Optional[list] = None
+) -> Optional[dict]:
+    """Parse and redact the last structured `AGY_ERROR: {...}` JSON line using strict LF framing."""
+    raw = _extract_agy_error_raw(stderr_text)
+    if not raw:
+        return None
+    extracted: dict = {}
+    for key, limit in (("status", 80), ("reason", 80), ("short_error", 200)):
+        val = raw.get(key)
+        if isinstance(val, str) and val:
+            extracted[key] = _redact_and_truncate(val, sensitive_values, limit)
+    if "retryable" in raw:
+        extracted["retryable"] = raw["retryable"]
+    return extracted or None
 
 
 def _build_failure_diagnostics(
@@ -607,12 +624,15 @@ def _build_failure_diagnostics(
     else:
         phase = "before_init"
 
+    raw_finished_reason: Optional[str] = None
     finished_reason: Optional[str] = None
     if isinstance(result_payload, dict):
         raw_fr = result_payload.get("finished_reason")
         if isinstance(raw_fr, str) and raw_fr.strip():
-            finished_reason = _redact_and_truncate(raw_fr.strip(), sensitive_values, 80)
+            raw_finished_reason = raw_fr.strip()
+            finished_reason = _redact_and_truncate(raw_finished_reason, sensitive_values, 80)
 
+    raw_agy_error = _extract_agy_error_raw(stderr_text)
     agy_error = _extract_agy_error(stderr_text, sensitive_values)
 
     interrupted = False
@@ -623,13 +643,13 @@ def _build_failure_diagnostics(
             interrupted = True
         elif isinstance(res_error, str) and "interrupted" in res_error.lower():
             interrupted = True
-        elif isinstance(finished_reason, str) and finished_reason.lower() in {
+        elif isinstance(raw_finished_reason, str) and raw_finished_reason.lower() in {
             "interrupted",
             "canceled",
             "print_timeout",
         }:
             interrupted = True
-    if isinstance(agy_error, dict) and str(agy_error.get("reason") or "").lower() in {
+    if isinstance(raw_agy_error, dict) and str(raw_agy_error.get("reason") or "").lower() in {
         "interrupted",
         "canceled",
         "print_timeout",
@@ -691,14 +711,10 @@ def _build_failure_diagnostics(
     }
 
 
-def _stream_has_posix_fd(stream: Any) -> bool:
-    if os.name != "posix":
-        return False
-    try:
-        fd = stream.fileno()
-    except (AttributeError, ValueError, OSError, io.UnsupportedOperation):
-        return False
-    return isinstance(fd, int) and not isinstance(fd, bool) and fd >= 0
+def _stream_uses_direct_emit(stream: Any) -> bool:
+    if isinstance(stream, (io.StringIO, io.BytesIO)):
+        return True
+    return _find_underlying_posix_fd(stream) is not None
 
 
 class _AgyProgressTracker:
@@ -719,6 +735,8 @@ class _AgyProgressTracker:
         self._queue: collections.deque = collections.deque(maxlen=64)
         self._closed = False
         self._writer_thread: Optional[threading.Thread] = None
+        self._pending_fd_bytes = bytearray()
+        self._last_fd_stream: Any = None
         self._gate_id = gate_id
         self._artifact_key = artifact_key
         self._attempt = attempt
@@ -767,13 +785,25 @@ class _AgyProgressTracker:
     def _emit_direct_batch(self, direct_batch: list) -> None:
         for stream, kwargs in direct_batch:
             try:
+                if _find_underlying_posix_fd(stream) is not None:
+                    self._last_fd_stream = stream
                 emit_review_progress(
                     self._gate_id,
                     self._artifact_key,
                     self._attempt,
                     stream=stream,
                     nonblocking=True,
+                    _pending=self._pending_fd_bytes,
                     **kwargs,
+                )
+            except Exception:
+                pass
+
+    def _flush_pending_fd(self) -> None:
+        if self._pending_fd_bytes and self._last_fd_stream is not None:
+            try:
+                _try_nonblocking_posix_fd_write(
+                    self._last_fd_stream, b"", pending=self._pending_fd_bytes
                 )
             except Exception:
                 pass
@@ -794,7 +824,7 @@ class _AgyProgressTracker:
             "continuation_index": self._continuation_index,
         }
         stream = sys.stderr
-        if _stream_has_posix_fd(stream):
+        if _stream_uses_direct_emit(stream):
             direct_batch.append((stream, kwargs))
             return
         self._queue.append((stream, kwargs))
@@ -813,6 +843,7 @@ class _AgyProgressTracker:
             self._closed = True
             self._cv.notify_all()
             thread = self._writer_thread
+        self._flush_pending_fd()
         if thread is not None:
             thread.join(timeout=max(0.0, float(timeout)))
             if thread.is_alive():
@@ -914,12 +945,12 @@ class _AgyProgressTracker:
         with self._lock:
             now = time.monotonic()
             interval = float(HEARTBEAT_INTERVAL_SECONDS)
-            if not math.isfinite(interval) or interval <= 0:
-                return
-            if (now - self._last_emit_monotonic) >= interval:
+            if math.isfinite(interval) and interval > 0 and (now - self._last_emit_monotonic) >= interval:
                 self._emit_locked("heartbeat", now, direct_batch)
         if direct_batch:
             self._emit_direct_batch(direct_batch)
+        else:
+            self._flush_pending_fd()
 
     def snapshot(self) -> dict:
         with self._lock:

@@ -2417,6 +2417,68 @@ class CommonHardeningTests(unittest.TestCase):
             self.assertIn("custom-[REDACTED]-key", parsed)
             self.assertEqual(["val-[REDACTED]"], parsed["custom-[REDACTED]-key"])
 
+    def test_r4_short_proxy_password_and_nested_custom_diagnostics_redaction(self) -> None:
+        # 1) Single-char proxy password 'O' MUST NOT corrupt APPROVE verdict during persist_success.
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxyuser:O@proxy.example.com:8080"}):
+            sens_o = common._known_sensitive_values("/nonexistent/settings.json", None)
+        with tempfile.TemporaryDirectory() as directory:
+            out_path = Path(directory) / "review.md"
+            res = common.ReviewResult(
+                status="success",
+                text="APPROVE\nVerified clean.\npass=O\n",
+                envelope={"session_id": _AGY_UUID, "total_cost_usd": None},
+                exit_code=0,
+            )
+            common.persist_success(str(out_path), "gate-o", res, sensitive_values=sens_o, reviewer="Antigravity")
+            written = out_path.read_text(encoding="utf-8")
+            self.assertIn("APPROVE", written)
+            self.assertNotIn("APPR[REDACTED]VE", written)
+            self.assertIn("pass=[REDACTED]", written)
+
+            # 2) Single-char proxy password 'a' MUST NOT corrupt /private/var/... paths or UUID in cost_log.
+            with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxyuser:a@proxy.example.com:8080"}):
+                sens_a = common._known_sensitive_values("/nonexistent/settings.json", None)
+            sample_path = "/private/var/folders/8t/tmp123/review.md"
+            self.assertEqual(sample_path, common._redact_sensitive_text(sample_path, sens_a))
+            cost_path = Path(directory) / "cost.jsonl"
+            common.log_cost(
+                {"total_cost_usd": None},
+                str(cost_path),
+                "gate-a",
+                1.2,
+                extra={"session_id": _AGY_UUID},
+                sensitive_values=sens_a,
+            )
+            cost_rec = json.loads(cost_path.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(_AGY_UUID, cost_rec["session_id"])
+
+            # 3) Preserved top-level diagnostics keys/enums MUST NOT bypass redaction inside nested custom dicts.
+            hpath = common.fail_closed(
+                str(Path(directory) / "handoffs"),
+                "gate-nested-custom",
+                "other_error",
+                "boom",
+                "Req.",
+                sensitive_values=["in_progress", "init_received", "secret-val"],
+                reviewer="Antigravity",
+                diagnostics={
+                    "phase": "in_progress",
+                    "init_received": True,
+                    "custom": {
+                        "phase": "in_progress",
+                        "init_received": "secret-val",
+                    },
+                },
+            )
+            text = Path(hpath).read_text(encoding="utf-8")
+            parsed = json.loads(text.split("```json\n", 1)[1].split("\n```", 1)[0])
+            self.assertEqual("in_progress", parsed["phase"])
+            self.assertTrue(parsed["init_received"])
+            # Inside nested `custom` dict, neither `init_received` key nor `in_progress` value may bypass redaction.
+            self.assertNotIn("init_received", parsed["custom"])
+            self.assertIn("[REDACTED]", parsed["custom"])
+            self.assertEqual("[REDACTED]", parsed["custom"]["phase"])
+
 
 _AGY_VALID_HELP = """Usage of agy:
   --add-dir                       Add a directory to the workspace (repeatable)

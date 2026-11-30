@@ -546,7 +546,18 @@ def _sanitize_utf8_text(text: str) -> str:
 def _redact_sensitive_text(value: str, sensitive_values: Optional[list] = None) -> str:
     redacted = value
     for sensitive_value in sorted(sensitive_values or [], key=len, reverse=True):
-        if isinstance(sensitive_value, str) and sensitive_value:
+        if not isinstance(sensitive_value, str) or not sensitive_value:
+            continue
+        if len(sensitive_value) <= 5 and sensitive_value.isalnum():
+            # Short pure-alphanumeric credentials (e.g. proxy password "a", "O", "in", "pw")
+            # match only on token boundaries so they cannot corrupt unrelated words, verdicts
+            # ("APPROVE"), filesystem paths ("/private/var"), or UUID hex segments.
+            redacted = re.sub(
+                rf"(?<!\w){re.escape(sensitive_value)}(?!\w)",
+                "[REDACTED]",
+                redacted,
+            )
+        else:
             redacted = redacted.replace(sensitive_value, "[REDACTED]")
     for pattern, replacement in _SECRET_PATTERNS:
         redacted = pattern.sub(replacement, redacted)
@@ -598,12 +609,9 @@ _FIXED_DIAGNOSTICS_KEYS = frozenset(
         "finished_reason",
         "agy_error",
         "agy_log_path",
-        "status",
-        "reason",
-        "retryable",
-        "short_error",
     }
 )
+_FIXED_AGY_ERROR_KEYS = frozenset({"status", "reason", "retryable", "short_error"})
 _FIXED_DIAGNOSTICS_ENUMS = {
     "phase": frozenset({"before_init", "waiting_first_step", "in_progress", "after_terminal_result"}),
     "last_event_type": frozenset({"init", "step_update", "result"}),
@@ -614,25 +622,74 @@ _FIXED_DIAGNOSTICS_ENUMS = {
 }
 
 
-def _try_nonblocking_posix_fd_write(stream: Any, payload_bytes: bytes) -> bool:
-    """Best-effort kernel non-blocking POSIX fd write (drops cleanly on full/oversized pipe or socket).
-
-    Returns True when ``stream`` is backed by a real POSIX file descriptor and
-    handled (written or dropped), or False when caller should use ``stream.write``.
-    """
-    if os.name != "posix":
-        return False
+def _find_underlying_posix_fd(
+    stream: Any, _depth: int = 0, _seen: Optional[set] = None
+) -> Optional[int]:
+    """Return a real POSIX file descriptor backing ``stream`` (directly or wrapped), or None."""
+    if os.name != "posix" or stream is None or _depth > 3:
+        return None
+    if isinstance(stream, (io.StringIO, io.BytesIO)):
+        return None
+    seen = set() if _seen is None else _seen
+    obj_id = id(stream)
+    if obj_id in seen:
+        return None
+    seen.add(obj_id)
     try:
         fd = stream.fileno()
     except (AttributeError, ValueError, OSError, io.UnsupportedOperation):
-        return False
-    if not isinstance(fd, int) or isinstance(fd, bool) or fd < 0:
+        fd = None
+    if isinstance(fd, int) and not isinstance(fd, bool) and fd >= 0:
+        return fd
+    candidates: list = []
+    try:
+        candidates.extend(vars(stream).values())
+    except TypeError:
+        pass
+    for attr_name in ("buffer", "raw", "stream", "_stream", "wrapped", "_wrapped"):
+        val = getattr(stream, attr_name, None)
+        if val is not None:
+            candidates.append(val)
+    write_fn = getattr(stream, "write", None)
+    closure = getattr(write_fn, "__closure__", None)
+    if closure:
+        for cell in closure:
+            try:
+                candidates.append(cell.cell_contents)
+            except ValueError:
+                pass
+    code = getattr(write_fn, "__code__", None)
+    globs = getattr(write_fn, "__globals__", None)
+    if code is not None and isinstance(globs, dict):
+        for name in getattr(code, "co_names", ()):
+            if name in globs:
+                candidates.append(globs[name])
+    for cand in candidates:
+        found = _find_underlying_posix_fd(cand, _depth + 1, seen)
+        if found is not None:
+            return found
+    return None
+
+
+def _try_nonblocking_posix_fd_write(
+    stream: Any, payload_bytes: bytes, *, pending: Optional[bytearray] = None
+) -> bool:
+    """Best-effort kernel non-blocking POSIX fd write with short-write framing protection.
+
+    Returns True when ``stream`` is backed by a real POSIX file descriptor and
+    handled (written, partially buffered in ``pending``, or dropped), or False
+    when caller should fall back to ``stream.write``.
+    """
+    fd = _find_underlying_posix_fd(stream)
+    if fd is None:
         return False
     try:
         mode = os.fstat(fd).st_mode
     except OSError:
         return False
     if stat.S_ISREG(mode):
+        if not payload_bytes:
+            return True
         view = memoryview(payload_bytes)
         offset = 0
         while offset < len(payload_bytes):
@@ -653,30 +710,48 @@ def _try_nonblocking_posix_fd_write(stream: Any, payload_bytes: bytes) -> bool:
                 max_atomic = conf_val
         except (OSError, ValueError, AttributeError):
             pass
-    if len(payload_bytes) > max_atomic:
+
+    def _nb_write_once(data: bytes) -> int:
+        try:
+            _, writable, _ = select.select([], [fd], [], 0.0)
+        except (OSError, ValueError):
+            return -1
+        if not writable:
+            return 0
+        try:
+            was_blocking = os.get_blocking(fd)
+        except OSError:
+            return -1
+        try:
+            if was_blocking:
+                os.set_blocking(fd, False)
+            return os.write(fd, data)
+        except BlockingIOError:
+            return 0
+        except OSError:
+            return -1
+        finally:
+            if was_blocking:
+                try:
+                    os.set_blocking(fd, True)
+                except OSError:
+                    pass
+
+    # Flush any short-write remainder from a previous socket/device line BEFORE
+    # emitting a new JSON line so two records are never glued onto one frame.
+    if pending is not None and pending:
+        while pending:
+            written = _nb_write_once(bytes(pending))
+            if written > 0:
+                del pending[:written]
+            else:
+                return True
+
+    if not payload_bytes or len(payload_bytes) > max_atomic:
         return True
-    try:
-        _, writable, _ = select.select([], [fd], [], 0.0)
-    except (OSError, ValueError):
-        return True
-    if not writable:
-        return True
-    try:
-        was_blocking = os.get_blocking(fd)
-    except OSError:
-        return True
-    try:
-        if was_blocking:
-            os.set_blocking(fd, False)
-        os.write(fd, payload_bytes)
-    except OSError:
-        pass
-    finally:
-        if was_blocking:
-            try:
-                os.set_blocking(fd, True)
-            except OSError:
-                pass
+    written = _nb_write_once(payload_bytes)
+    if 0 < written < len(payload_bytes) and pending is not None:
+        pending.extend(payload_bytes[written:])
     return True
 
 
@@ -696,6 +771,7 @@ def emit_review_progress(
     continuation_index: Optional[int] = None,
     stream: Any = None,
     nonblocking: bool = False,
+    _pending: Optional[bytearray] = None,
 ) -> None:
     """Emit a redacted stderr progress event without changing stdout.
 
@@ -703,9 +779,10 @@ def emit_review_progress(
     `to_codex`/`to_claude`/`to_grok`) so callers can distinguish startup stalls
     (`step_count == 0`) from active tool execution or model reasoning.
     When ``nonblocking=True`` on POSIX real non-regular file descriptors (pipes,
-    sockets, char devices), enforces a bounded single-write cap plus kernel
-    ``O_NONBLOCK`` ``os.write`` and drops cleanly if full or oversized so stderr
-    backpressure never blocks the caller or process shutdown.
+    sockets, char devices — including wrapped fds), enforces a bounded
+    single-write cap plus kernel ``O_NONBLOCK`` ``os.write`` with short-write
+    remainder tracking so stderr backpressure never blocks the caller, tears LF
+    JSON framing, or stalls process shutdown.
     """
     try:
         elapsed = float(elapsed_seconds)
@@ -751,7 +828,7 @@ def emit_review_progress(
         payload["continuation"] = continuation_index
     target = sys.stderr if stream is None else stream
     line = json.dumps(payload, ensure_ascii=True, sort_keys=True, allow_nan=False) + "\n"
-    if nonblocking and _try_nonblocking_posix_fd_write(target, line.encode("utf-8")):
+    if nonblocking and _try_nonblocking_posix_fd_write(target, line.encode("utf-8"), pending=_pending):
         return
     target.write(line)
     target.flush()
@@ -760,6 +837,28 @@ def emit_review_progress(
 def _safe_gate_id(gate_id: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9._-]+", "-", gate_id).strip("-.")
     return safe or "review-gate"
+
+
+def _is_valid_uuid(value: object) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        UUID(value.strip())
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return True
+
+
+def _safe_session_id_value(
+    raw_session: object, sensitive_values: Optional[list], *, sensitive_replacement: Optional[str]
+) -> Optional[str]:
+    if not isinstance(raw_session, str) or not raw_session.strip():
+        return None
+    if _is_sensitive_session_id(raw_session, sensitive_values):
+        return sensitive_replacement
+    if _is_valid_uuid(raw_session):
+        return raw_session.strip()
+    return _redact_sensitive_text(raw_session, sensitive_values) or None
 
 
 def _atomic_write_text(path: str, body: str) -> None:
@@ -794,24 +893,36 @@ def _redact_value(
     redact_keys: bool = False,
     preserved_keys: Optional[frozenset] = None,
     preserved_field_enums: Optional[dict] = None,
+    preserved_child_keys: Optional[dict] = None,
+    _depth: int = 0,
+    _parent_key: Optional[str] = None,
 ) -> Any:
     if isinstance(value, str):
         return _redact_sensitive_text(value, sensitive_values)
     if isinstance(value, float) and not math.isfinite(value):
         return None
     if isinstance(value, dict):
+        if _depth == 0:
+            active_preserved_keys = preserved_keys
+            active_preserved_enums = preserved_field_enums
+        elif _depth == 1 and preserved_child_keys and _parent_key in preserved_child_keys:
+            active_preserved_keys = preserved_child_keys[_parent_key]
+            active_preserved_enums = None
+        else:
+            active_preserved_keys = None
+            active_preserved_enums = None
         result = {}
         for k, v in value.items():
-            if redact_keys and isinstance(k, str) and not (preserved_keys and k in preserved_keys):
+            if redact_keys and isinstance(k, str) and not (active_preserved_keys and k in active_preserved_keys):
                 new_k = _redact_sensitive_text(k, sensitive_values)
             else:
                 new_k = k
             if (
                 isinstance(v, str)
-                and preserved_field_enums
+                and active_preserved_enums
                 and isinstance(k, str)
-                and k in preserved_field_enums
-                and v in preserved_field_enums[k]
+                and k in active_preserved_enums
+                and v in active_preserved_enums[k]
             ):
                 new_v: Any = v
             else:
@@ -821,6 +932,9 @@ def _redact_value(
                     redact_keys=redact_keys,
                     preserved_keys=preserved_keys,
                     preserved_field_enums=preserved_field_enums,
+                    preserved_child_keys=preserved_child_keys,
+                    _depth=_depth + 1,
+                    _parent_key=k if isinstance(k, str) else None,
                 )
             result[new_k] = new_v
         return result
@@ -832,6 +946,9 @@ def _redact_value(
                 redact_keys=redact_keys,
                 preserved_keys=preserved_keys,
                 preserved_field_enums=preserved_field_enums,
+                preserved_child_keys=preserved_child_keys,
+                _depth=_depth + 1,
+                _parent_key=None,
             )
             for item in value
         ]
@@ -887,6 +1004,7 @@ def fail_closed(
                 redact_keys=True,
                 preserved_keys=_FIXED_DIAGNOSTICS_KEYS,
                 preserved_field_enums=_FIXED_DIAGNOSTICS_ENUMS,
+                preserved_child_keys={"agy_error": _FIXED_AGY_ERROR_KEYS},
             )
             diag_json = json.dumps(
                 safe_diag,
@@ -968,31 +1086,28 @@ def persist_success(
     if result.status != "success" or not isinstance(result.text, str) or not result.text.strip():
         raise ValueError("only a verified non-empty review can be persisted")
     raw_session = result.envelope.get("session_id")
-    if isinstance(raw_session, str) and raw_session.strip():
-        session_id = (
-            "[REDACTED]"
-            if _is_sensitive_session_id(raw_session, sensitive_values)
-            else _redact_sensitive_text(raw_session, sensitive_values)
-        )
-    else:
-        session_id = "unknown"
+    session_id = (
+        _safe_session_id_value(raw_session, sensitive_values, sensitive_replacement="[REDACTED]")
+        or "unknown"
+    )
     if "total_cost_usd" in result.envelope:
         normalized_cost = _normalize_cost_usd(result.envelope.get("total_cost_usd"))
         total_cost = "None" if normalized_cost is None else normalized_cost
     else:
         total_cost = "unknown"
     safe_gate = _safe_gate_id(_redact_sensitive_text(str(gate_id), sensitive_values))
+    safe_reviewer = _redact_sensitive_text(str(reviewer), sensitive_values)
     safe_text = _redact_sensitive_text(result.text, sensitive_values)
-    body = (
+    body = _sanitize_utf8_text(
         f"# Cross-Agent Review - {safe_gate}\n\n"
-        f"Reviewer: {reviewer}\n"
+        f"Reviewer: {safe_reviewer}\n"
         f"Gate: `{safe_gate}`\n"
         f"Reviewer session: `{session_id}`\n"
         f"Reported cost USD: `{total_cost}`\n\n"
         "## Review\n\n"
         f"{safe_text.rstrip()}\n"
     )
-    _atomic_write_text(output_path, _redact_sensitive_text(body, sensitive_values))
+    _atomic_write_text(output_path, body)
     return output_path
 
 # --- cost logging ------------------------------------------------------------
@@ -1029,6 +1144,10 @@ def log_cost(
         record.update(_redact_value(extra, sensitive_values))
         if "total_cost_usd" in extra:
             record["total_cost_usd"] = _normalize_cost_usd(record["total_cost_usd"])
+        if "session_id" in extra:
+            record["session_id"] = _safe_session_id_value(
+                extra.get("session_id"), sensitive_values, sensitive_replacement=None
+            )
     line = json.dumps(record, sort_keys=True, allow_nan=False)
     os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
     with open(log_path, "a", encoding="utf-8") as fh:
@@ -1188,14 +1307,9 @@ def run_review_gate(
                 extra.update(extra_of(result))
                 if continuation is not None:
                     raw_sid = result.envelope.get("session_id")
-                    if isinstance(raw_sid, str) and raw_sid:
-                        safe_sid = (
-                            None
-                            if _is_sensitive_session_id(raw_sid, sensitive_values)
-                            else _redact_sensitive_text(raw_sid, sensitive_values) or None
-                        )
-                    else:
-                        safe_sid = None
+                    safe_sid = _safe_session_id_value(
+                        raw_sid, sensitive_values, sensitive_replacement=None
+                    )
                     extra.update(
                         attempt=attempt,
                         continuation=continuation.data["continuation"],
