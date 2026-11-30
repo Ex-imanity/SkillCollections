@@ -18,6 +18,7 @@ never make real model calls.
 from __future__ import annotations
 
 import argparse
+import collections
 import errno
 import json
 import math
@@ -27,6 +28,7 @@ import selectors
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -39,6 +41,7 @@ from .common import (
     DEFAULT_SETTINGS_PATH,
     MODEL_FLAG,
     ReviewResult,
+    _is_sensitive_session_id,
     _known_sensitive_values,
     _redact_sensitive_text,
     build_reviewer_prompt,
@@ -286,6 +289,32 @@ def _strict_nonneg_int(value: object) -> Optional[int]:
     return None
 
 
+def _finite_nonneg_seconds(value: object) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return round(max(0.0, num), 3)
+
+
+def _extract_step_update_fields(obj: dict) -> tuple:
+    su = obj.get("step_update")
+    if not isinstance(su, dict):
+        return None, None, None, None
+    s_idx = _strict_nonneg_int(su.get("step_index"))
+    raw_type = su.get("step_type")
+    s_type = raw_type.strip() if isinstance(raw_type, str) and raw_type.strip() else None
+    raw_state = su.get("state")
+    s_state = raw_state.strip() if isinstance(raw_state, str) and raw_state.strip() else None
+    raw_tool = su.get("tool_name")
+    s_tool = raw_tool.strip() if isinstance(raw_tool, str) and raw_tool.strip() else None
+    return s_idx, s_type, s_state, s_tool
+
+
 def _extract_usage(usage_obj: object) -> Optional[dict]:
     if not isinstance(usage_obj, dict):
         return None
@@ -427,20 +456,15 @@ def parse_agy_stream(raw_stdout: Any, *, allow_trailing_truncation: bool = False
                 malformed_events += 1
         elif ev_name == "step_update":
             step_update_count += 1
-            su = obj.get("step_update")
-            if isinstance(su, dict):
-                s_idx = _strict_nonneg_int(su.get("step_index"))
-                if s_idx is not None:
-                    last_step_index = s_idx
-                s_type = su.get("step_type")
-                if isinstance(s_type, str) and s_type.strip():
-                    last_step_type = s_type.strip()
-                s_state = su.get("state")
-                if isinstance(s_state, str) and s_state.strip():
-                    last_step_state = s_state.strip()
-                s_tool = su.get("tool_name")
-                if isinstance(s_tool, str) and s_tool.strip():
-                    last_tool_name = s_tool.strip()
+            s_idx, s_type, s_state, s_tool = _extract_step_update_fields(obj)
+            if s_idx is not None:
+                last_step_index = s_idx
+            if s_type is not None:
+                last_step_type = s_type
+            if s_state is not None:
+                last_step_state = s_state
+            if s_tool is not None:
+                last_tool_name = s_tool
         elif ev_name == "result":
             total_result_events += 1
             if result_index is None:
@@ -489,9 +513,7 @@ def _redact_and_truncate(
 
 
 def _is_sensitive_id(session_id: Optional[str], sensitive_values: Optional[list]) -> bool:
-    if session_id is None:
-        return False
-    return _redact_sensitive_text(session_id, sensitive_values) != session_id
+    return _is_sensitive_session_id(session_id, sensitive_values)
 
 
 def _safe_stdout_path(path: object, sensitive_values: Optional[list]) -> Optional[str]:
@@ -593,7 +615,7 @@ def _build_failure_diagnostics(
     if isinstance(result_payload, dict):
         res_status = result_payload.get("status")
         res_error = result_payload.get("error")
-        if res_status in {"INTERRUPTED", "CANCELED"}:
+        if isinstance(res_status, str) and res_status in {"INTERRUPTED", "CANCELED"}:
             interrupted = True
         elif isinstance(res_error, str) and "interrupted" in res_error.lower():
             interrupted = True
@@ -615,22 +637,21 @@ def _build_failure_diagnostics(
             return _redact_and_truncate(val.strip(), sensitive_values, 80)
         return None
 
-    elapsed_val = (
-        round(max(0.0, float(elapsed_seconds)), 3)
-        if isinstance(elapsed_seconds, (int, float))
-        and not isinstance(elapsed_seconds, bool)
-        and math.isfinite(float(elapsed_seconds))
+    elapsed_val = _finite_nonneg_seconds(elapsed_seconds)
+    tracker_aligned = (
+        parsed is None
+        or (
+            bool(snap.get("init_received", False)) == init_received
+            and int(snap.get("step_update_count", 0)) == step_update_count
+            and bool(snap.get("result_received", False)) == result_received
+            and snap.get("last_event_type") == last_event_type
+        )
+    )
+    since_last = (
+        _finite_nonneg_seconds(snap.get("seconds_since_last_event"))
+        if tracker_aligned
         else None
     )
-    since_last = snap.get("seconds_since_last_event")
-    if not (
-        isinstance(since_last, (int, float))
-        and not isinstance(since_last, bool)
-        and math.isfinite(float(since_last))
-    ):
-        since_last = None
-    else:
-        since_last = round(max(0.0, float(since_last)), 3)
 
     return {
         "phase": phase,
@@ -652,7 +673,7 @@ def _build_failure_diagnostics(
 
 
 class _AgyProgressTracker:
-    """Thread-safe incremental NDJSON observer emitting redacted stderr progress."""
+    """Thread-safe incremental NDJSON observer with non-blocking droppable stderr emission."""
 
     def __init__(
         self,
@@ -665,6 +686,10 @@ class _AgyProgressTracker:
         start_monotonic: Optional[float] = None,
     ) -> None:
         self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
+        self._queue: collections.deque = collections.deque(maxlen=64)
+        self._closed = False
+        self._writer_thread: Optional[threading.Thread] = None
         self._gate_id = gate_id
         self._artifact_key = artifact_key
         self._attempt = attempt
@@ -688,25 +713,68 @@ class _AgyProgressTracker:
         self._last_step_sig: Optional[tuple] = None
         self._last_step_emit_monotonic: float = 0.0
 
+    def _writer_loop(self) -> None:
+        while True:
+            with self._cv:
+                while not self._queue and not self._closed:
+                    self._cv.wait()
+                if not self._queue:
+                    return
+                stream, kwargs = self._queue.popleft()
+            try:
+                emit_review_progress(
+                    self._gate_id,
+                    self._artifact_key,
+                    self._attempt,
+                    stream=stream,
+                    **kwargs,
+                )
+            except Exception:
+                pass
+
     def _emit_locked(self, event: str, now: float) -> None:
         self._last_emit_monotonic = now
-        try:
-            emit_review_progress(
-                self._gate_id,
-                self._artifact_key,
-                self._attempt,
-                event=event,
-                elapsed_seconds=max(0.0, now - self._start_monotonic),
-                step_count=self._step_update_count,
-                last_step_type=self._last_step_type,
-                last_step_state=self._last_step_state,
-                last_tool_name=self._last_tool_name,
-                session_id=self._session_id,
-                sensitive_values=self._sensitive_values,
-                continuation_index=self._continuation_index,
-            )
-        except Exception:
-            pass
+        if self._closed:
+            return
+        kwargs = {
+            "event": event,
+            "elapsed_seconds": max(0.0, now - self._start_monotonic),
+            "step_count": self._step_update_count,
+            "last_step_type": self._last_step_type,
+            "last_step_state": self._last_step_state,
+            "last_tool_name": self._last_tool_name,
+            "session_id": self._session_id,
+            "sensitive_values": self._sensitive_values,
+            "continuation_index": self._continuation_index,
+        }
+        self._queue.append((sys.stderr, kwargs))
+        if self._writer_thread is None:
+            try:
+                thread = threading.Thread(target=self._writer_loop, daemon=True)
+                thread.start()
+                self._writer_thread = thread
+            except RuntimeError:
+                self._queue.clear()
+                return
+        self._cv.notify()
+
+    def close(self, timeout: float = 0.03) -> None:
+        with self._cv:
+            self._closed = True
+            self._cv.notify_all()
+            thread = self._writer_thread
+        if thread is not None:
+            thread.join(timeout=max(0.0, float(timeout)))
+            if thread.is_alive():
+                with self._cv:
+                    self._queue.clear()
+
+    def seconds_until_heartbeat(self) -> float:
+        with self._lock:
+            interval = float(HEARTBEAT_INTERVAL_SECONDS)
+            if not math.isfinite(interval) or interval <= 0:
+                return float("inf")
+            return max(0.0, interval - (time.monotonic() - self._last_emit_monotonic))
 
     def feed_chunk(self, chunk: bytes) -> None:
         if not chunk:
@@ -764,27 +832,15 @@ class _AgyProgressTracker:
                     self._emit_locked("init", now)
                 elif ev_name == "step_update":
                     self._step_update_count += 1
-                    su = obj.get("step_update")
-                    s_idx: Optional[int] = None
-                    s_type: Optional[str] = None
-                    s_state: Optional[str] = None
-                    s_tool: Optional[str] = None
-                    if isinstance(su, dict):
-                        s_idx = _strict_nonneg_int(su.get("step_index"))
-                        if s_idx is not None:
-                            self._last_step_index = s_idx
-                        raw_type = su.get("step_type")
-                        if isinstance(raw_type, str) and raw_type.strip():
-                            s_type = raw_type.strip()
-                            self._last_step_type = s_type
-                        raw_state = su.get("state")
-                        if isinstance(raw_state, str) and raw_state.strip():
-                            s_state = raw_state.strip()
-                            self._last_step_state = s_state
-                        raw_tool = su.get("tool_name")
-                        if isinstance(raw_tool, str) and raw_tool.strip():
-                            s_tool = raw_tool.strip()
-                            self._last_tool_name = s_tool
+                    s_idx, s_type, s_state, s_tool = _extract_step_update_fields(obj)
+                    if s_idx is not None:
+                        self._last_step_index = s_idx
+                    if s_type is not None:
+                        self._last_step_type = s_type
+                    if s_state is not None:
+                        self._last_step_state = s_state
+                    if s_tool is not None:
+                        self._last_tool_name = s_tool
                     sig = (s_idx, s_type, s_state, s_tool)
                     if (
                         sig != self._last_step_sig
@@ -1182,6 +1238,11 @@ def _run_agy_subprocess_posix(
                     open_readers.discard(tag)
                 elif tag == "stdout":
                     stdout_chunks.append(chunk)
+                    if on_stdout_chunk is not None:
+                        try:
+                            on_stdout_chunk(chunk)
+                        except Exception:
+                            pass
                 else:
                     stderr_chunks.append(chunk)
 
@@ -1239,6 +1300,7 @@ def _run_agy_subprocess_windows(
     cwd: Optional[str],
     on_stdout_chunk: Optional[Callable[[bytes], None]] = None,
     on_tick: Optional[Callable[[], None]] = None,
+    next_tick_delay: Optional[Callable[[], float]] = None,
 ):
     process = subprocess.Popen(
         argv,
@@ -1356,7 +1418,22 @@ def _run_agy_subprocess_windows(
                 rem = overall_deadline - time.monotonic()
                 if rem <= 0:
                     raise subprocess.TimeoutExpired(argv, timeout)
-                slice_cap = float(HEARTBEAT_INTERVAL_SECONDS)
+                if next_tick_delay is not None:
+                    try:
+                        slice_cap = float(next_tick_delay())
+                    except Exception:
+                        slice_cap = float(HEARTBEAT_INTERVAL_SECONDS)
+                    if math.isfinite(slice_cap) and slice_cap <= 0:
+                        try:
+                            on_tick()
+                        except Exception:
+                            pass
+                        try:
+                            slice_cap = float(next_tick_delay())
+                        except Exception:
+                            slice_cap = float(HEARTBEAT_INTERVAL_SECONDS)
+                else:
+                    slice_cap = float(HEARTBEAT_INTERVAL_SECONDS)
                 if not math.isfinite(slice_cap) or slice_cap <= 0:
                     slice_cap = rem
                 wait_slice = min(rem, slice_cap)
@@ -1441,6 +1518,7 @@ def _run_agy_subprocess(
     cwd: Optional[str] = None,
     on_stdout_chunk: Optional[Callable[[bytes], None]] = None,
     on_tick: Optional[Callable[[], None]] = None,
+    next_tick_delay: Optional[Callable[[], float]] = None,
 ):
     """Strictly bounded subprocess runner for `agy` (never holds marker lock unboundedly)."""
     input_bytes = _to_utf8_bytes(input)
@@ -1462,6 +1540,7 @@ def _run_agy_subprocess(
         cwd=cwd,
         on_stdout_chunk=on_stdout_chunk,
         on_tick=on_tick,
+        next_tick_delay=next_tick_delay,
     )
 
 
@@ -1522,9 +1601,14 @@ def run_agy_review(
     if tracker is not None and invoke_runner is _REAL_RUN_AGY_SUBPROCESS:
         run_kwargs["on_stdout_chunk"] = tracker.feed_chunk
         run_kwargs["on_tick"] = tracker.maybe_heartbeat
+        run_kwargs["next_tick_delay"] = tracker.seconds_until_heartbeat
 
     try:
-        completed = invoke_runner(argv, **run_kwargs)
+        try:
+            completed = invoke_runner(argv, **run_kwargs)
+        finally:
+            if tracker is not None:
+                tracker.close()
     except subprocess.TimeoutExpired as exc:
         partial_out = getattr(exc, "stdout", None)
         if partial_out is None:
@@ -1862,6 +1946,7 @@ def run_agy_review(
             "total_cost_usd": None,  # agy reports token usage, not USD; never fake 0.
             "num_turns": num_turns,
             "status": "SUCCESS",
+            "diagnostics": _diag(parsed, stderr_text, result_payload),
         },
         exit_code=0,
     )

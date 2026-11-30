@@ -2245,6 +2245,84 @@ class CommonHardeningTests(unittest.TestCase):
             )
             self.assertNotIn("## Execution diagnostics", Path(plain_path).read_text(encoding="utf-8"))
 
+    def test_r1_review_fixes_redaction_surrogates_proxy_and_uppercase_uuid(self) -> None:
+        # 1) Diagnostics containing GOOGLE_API_KEY=... MUST stay valid JSON (no double redaction eating quotes).
+        with tempfile.TemporaryDirectory() as directory:
+            handoff_dir = Path(directory) / "handoffs"
+            api_secret = "AIzaSyQuoteBreakSecret000111222"
+            path = common.fail_closed(
+                str(handoff_dir),
+                "gate-json-safe",
+                "other_error",
+                "failed",
+                "Req.",
+                sensitive_values=[api_secret],
+                reviewer="Antigravity",
+                diagnostics={"agy_error": {"short_error": f"bad GOOGLE_API_KEY={api_secret}"}},
+            )
+            text = Path(path).read_text(encoding="utf-8")
+            self.assertNotIn(api_secret, text)
+            json_block = text.split("```json\n", 1)[1].split("\n```", 1)[0]
+            parsed = json.loads(json_block)
+            self.assertIn("[REDACTED]", parsed["agy_error"]["short_error"])
+
+            # 2) Lone surrogate in diagnostics or detail MUST NOT crash UTF-8 handoff write.
+            surr_path = common.fail_closed(
+                str(handoff_dir),
+                "gate-surrogate",
+                "other_error",
+                "bad \ud800 detail",
+                "Req.",
+                reviewer="Antigravity",
+                diagnostics={"agy_error": {"short_error": "surrogate \ud800 value"}},
+            )
+            surr_text = Path(surr_path).read_text(encoding="utf-8")
+            self.assertIn("## Execution diagnostics", surr_text)
+            surr_json = surr_text.split("```json\n", 1)[1].split("\n```", 1)[0]
+            json.loads(surr_json)
+
+            # 3) Unserializable diagnostics object MUST preserve base handoff without raising.
+            unser_path = common.fail_closed(
+                str(handoff_dir),
+                "gate-unser",
+                "other_error",
+                "still written",
+                "Req.",
+                reviewer="Antigravity",
+                diagnostics={"bad": object()},
+            )
+            self.assertIn("still written", Path(unser_path).read_text(encoding="utf-8"))
+
+        # 4) Proxy URL credentials from env and inline URL userinfo MUST be redacted.
+        proxy_url = "http://alice:SuperProxyPass999@proxy.example.com:8080"
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": proxy_url}):
+            sensitive = common._known_sensitive_values("/nonexistent/settings.json", None)
+        redacted = common._redact_sensitive_text(
+            f"via {proxy_url} pass=SuperProxyPass999 inline=https://bob:InlinePass888@other.example.com:3128/x",
+            sensitive,
+        )
+        self.assertNotIn("SuperProxyPass999", redacted)
+        self.assertNotIn("InlinePass888", redacted)
+        self.assertNotIn("alice:SuperProxyPass999", redacted)
+        self.assertNotIn("bob:InlinePass888", redacted)
+
+        # 5) Uppercase UUID matching lowercase sensitive UUID MUST be suppressed in emit_review_progress.
+        secret_uuid = "11111111-2222-4333-8444-555555555555"
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            common.emit_review_progress(
+                gate_id="gate-upper-uuid",
+                artifact_key="art-upper-uuid",
+                attempt=1,
+                event="init",
+                elapsed_seconds=0.1,
+                session_id=secret_uuid.upper(),
+                sensitive_values=[secret_uuid],
+            )
+        ev = json.loads(stderr_buf.getvalue().strip())
+        self.assertNotIn("session_id", ev)
+        self.assertNotIn(secret_uuid.upper(), stderr_buf.getvalue())
+
 
 _AGY_VALID_HELP = """Usage of agy:
   --add-dir                       Add a directory to the workspace (repeatable)

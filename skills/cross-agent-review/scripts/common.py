@@ -21,6 +21,8 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
+from urllib.parse import unquote, urlsplit
+from uuid import UUID
 
 # Cross-platform exclusive file locking. `fcntl` is POSIX-only and `msvcrt` is
 # Windows-only, so we bind whichever exists and expose one blocking primitive.
@@ -176,6 +178,7 @@ _SECRET_PATTERNS = (
     (re.compile(r"(?im)(ANTHROPIC_CUSTOM_HEADERS\s*[=:]\s*)[^\r\n]+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)((?:GEMINI|GOOGLE|GOOGLE_CLOUD)_API_KEY\s*[=:]\s*)\S+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)(Authorization\s*:\s*Bearer\s+)\S+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,15}://)([^/\s@\"']+)@"), r"\1[REDACTED]@"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{6,}\b"), "[REDACTED]"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED]"),
     (
@@ -438,15 +441,89 @@ def _read_env_block(settings_path: str) -> dict:
     return env if isinstance(env, dict) else {}
 
 
+_PROXY_URL_ENV_KEYS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
+
+
+def _extract_proxy_credentials(raw_url: str) -> list:
+    """Return credential substrings embedded in a proxy URL's userinfo, if any."""
+    if not isinstance(raw_url, str) or "@" not in raw_url:
+        return []
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError:
+        return []
+    if not (parsed.username or parsed.password):
+        return []
+    found: list = [raw_url]
+    if "@" in parsed.netloc:
+        raw_userinfo = parsed.netloc.rsplit("@", 1)[0]
+        for candidate in (raw_userinfo, unquote(raw_userinfo)):
+            if candidate and candidate not in found:
+                found.append(candidate)
+    if parsed.password:
+        for candidate in (parsed.password, unquote(parsed.password)):
+            if candidate and len(candidate) >= 3 and candidate not in found:
+                found.append(candidate)
+    return found
+
+
 def _known_sensitive_values(settings_path: str, explicit_env: Optional[dict]) -> list:
-    """Collect configured endpoint/token values without persisting them."""
-    candidates = []
-    for source in (_read_env_block(settings_path), explicit_env or {}):
+    """Collect configured endpoint/token/proxy-credential values without persisting them."""
+    candidates: list = []
+    settings_env = _read_env_block(settings_path)
+    for source in (settings_env, explicit_env or {}):
         for key in PROXY_ENV_KEYS:
             value = source.get(key)
             if isinstance(value, str) and value and value not in candidates:
                 candidates.append(value)
+    for source in (os.environ, settings_env, explicit_env or {}):
+        for key in _PROXY_URL_ENV_KEYS:
+            value = source.get(key) if hasattr(source, "get") else None
+            if isinstance(value, str) and value:
+                for cred in _extract_proxy_credentials(value):
+                    if cred not in candidates:
+                        candidates.append(cred)
     return candidates
+
+
+def _is_sensitive_session_id(
+    session_id: Optional[str], sensitive_values: Optional[list] = None
+) -> bool:
+    """Return True if session_id matches any sensitive value (case-insensitively for UUIDs)."""
+    if not isinstance(session_id, str) or not session_id:
+        return False
+    if _redact_sensitive_text(session_id, sensitive_values) != session_id:
+        return True
+    try:
+        target_uuid = UUID(session_id.strip())
+    except (ValueError, TypeError, AttributeError):
+        return False
+    canonical = str(target_uuid)
+    compact = target_uuid.hex
+    for secret in sensitive_values or []:
+        if not isinstance(secret, str) or not secret:
+            continue
+        lowered = secret.lower()
+        if canonical in lowered or compact in lowered:
+            return True
+        try:
+            if UUID(secret.strip()) == target_uuid:
+                return True
+        except (ValueError, TypeError, AttributeError):
+            continue
+    return False
+
+
+def _sanitize_utf8_text(text: str) -> str:
+    """Replace lone surrogates so UTF-8 file writes never fail with UnicodeEncodeError."""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
 
 
 def _redact_sensitive_text(value: str, sensitive_values: Optional[list] = None) -> str:
@@ -477,8 +554,12 @@ def emit_review_started(
         "timeout_seconds": timeout_seconds,
     }
     if continuation_index is not None:
-        payload.update(resumed=True, continuation=continuation_index,
-                       session_id=_redact_sensitive_text(session_id or "", sensitive_values))
+        safe_sid = (
+            "[REDACTED]"
+            if _is_sensitive_session_id(session_id, sensitive_values)
+            else _redact_sensitive_text(session_id or "", sensitive_values)
+        )
+        payload.update(resumed=True, continuation=continuation_index, session_id=safe_sid)
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True), file=sys.stderr, flush=True)
 
 
@@ -496,6 +577,7 @@ def emit_review_progress(
     session_id: Optional[str] = None,
     sensitive_values: Optional[list] = None,
     continuation_index: Optional[int] = None,
+    stream: Any = None,
 ) -> None:
     """Emit a redacted stderr progress event without changing stdout.
 
@@ -524,12 +606,15 @@ def emit_review_progress(
         payload["last_tool_name"] = _redact_sensitive_text(str(last_tool_name), sensitive_values)
     if session_id:
         sid = str(session_id)
-        if _redact_sensitive_text(sid, sensitive_values) == sid:
+        if not _is_sensitive_session_id(sid, sensitive_values):
             payload["session_id"] = sid
     if continuation_index is not None:
         payload["resumed"] = True
         payload["continuation"] = continuation_index
-    print(json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False), file=sys.stderr, flush=True)
+    target = sys.stderr if stream is None else stream
+    line = json.dumps(payload, ensure_ascii=True, sort_keys=True, allow_nan=False) + "\n"
+    target.write(line)
+    target.flush()
 
 
 def _safe_gate_id(gate_id: str) -> str:
@@ -616,21 +701,35 @@ def fail_closed(
     )
     diag_section = ""
     if isinstance(diagnostics, dict) and diagnostics:
-        safe_diag = _redact_value(diagnostics, sensitive_values)
-        diag_json = json.dumps(safe_diag, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
-        diag_section = f"## Execution diagnostics\n\n```json\n{diag_json}\n```\n\n"
-    body = (
+        try:
+            safe_diag = _redact_value(diagnostics, sensitive_values)
+            diag_json = json.dumps(
+                safe_diag,
+                ensure_ascii=True,
+                indent=2,
+                sort_keys=True,
+                allow_nan=False,
+            )
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            diag_section = ""
+        else:
+            diag_section = f"## Execution diagnostics\n\n```json\n{diag_json}\n```\n\n"
+    prefix = _redact_sensitive_text(
         f"# Cross-Agent Review Handoff — {safe_gate_heading}\n\n"
         f"Status: **{status}** (fail-closed)\n\n"
         f"Detail: {safe_detail}\n\n"
         f"The {safe_reviewer} adapter could not obtain a verified reviewer "
         "envelope, so it did NOT fabricate a review and did NOT change auth "
-        f"state. {next_step}\n\n"
-        f"{diag_section}"
-        "## Original review request (verbatim)\n\n"
-        f"{safe_request}\n"
+        f"state. {next_step}\n\n",
+        sensitive_values,
     )
-    _atomic_write_text(path, _redact_sensitive_text(body, sensitive_values))
+    suffix = _redact_sensitive_text(
+        "## Original review request (verbatim)\n\n"
+        f"{safe_request}\n",
+        sensitive_values,
+    )
+    body = _sanitize_utf8_text(f"{prefix}{diag_section}{suffix}")
+    _atomic_write_text(path, body)
     return path
 
 
@@ -684,11 +783,14 @@ def persist_success(
     if result.status != "success" or not isinstance(result.text, str) or not result.text.strip():
         raise ValueError("only a verified non-empty review can be persisted")
     raw_session = result.envelope.get("session_id")
-    session_id = (
-        _redact_sensitive_text(raw_session, sensitive_values)
-        if isinstance(raw_session, str) and raw_session.strip()
-        else "unknown"
-    )
+    if isinstance(raw_session, str) and raw_session.strip():
+        session_id = (
+            "[REDACTED]"
+            if _is_sensitive_session_id(raw_session, sensitive_values)
+            else _redact_sensitive_text(raw_session, sensitive_values)
+        )
+    else:
+        session_id = "unknown"
     if "total_cost_usd" in result.envelope:
         normalized_cost = _normalize_cost_usd(result.envelope.get("total_cost_usd"))
         total_cost = "None" if normalized_cost is None else normalized_cost
@@ -810,9 +912,18 @@ def run_review_gate(
         try:
             return continuation.finish(result)
         except (OSError, ValueError) as exc:
-            return gate_failure_result(handoff_dir, gate_id, "continuation_state_failure",
-                                       f"{type(exc).__name__}: {exc}", request_prompt,
-                                       sensitive_values, reviewer=reviewer)
+            diag = result.envelope.get("diagnostics") if isinstance(result.envelope, dict) else None
+            err_env = {"diagnostics": diag} if isinstance(diag, dict) and diag else None
+            return gate_failure_result(
+                handoff_dir,
+                gate_id,
+                "continuation_state_failure",
+                f"{type(exc).__name__}: {exc}",
+                request_prompt,
+                sensitive_values,
+                err_env,
+                reviewer=reviewer,
+            )
 
     def failure(*args, **kwargs) -> ReviewResult:
         kwargs.setdefault("resumable", False)
@@ -891,9 +1002,21 @@ def run_review_gate(
                     extra["provider"] = provider
                 extra.update(extra_of(result))
                 if continuation is not None:
-                    extra.update(attempt=attempt, continuation=continuation.data["continuation"],
-                                 resumed=continuation.resume,
-                                 session_id=_redact_sensitive_text(str(result.envelope.get("session_id") or ""), sensitive_values) or None)
+                    raw_sid = result.envelope.get("session_id")
+                    if isinstance(raw_sid, str) and raw_sid:
+                        safe_sid = (
+                            None
+                            if _is_sensitive_session_id(raw_sid, sensitive_values)
+                            else _redact_sensitive_text(raw_sid, sensitive_values) or None
+                        )
+                    else:
+                        safe_sid = None
+                    extra.update(
+                        attempt=attempt,
+                        continuation=continuation.data["continuation"],
+                        resumed=continuation.resume,
+                        session_id=safe_sid,
+                    )
                 try:
                     log_cost(
                         result.envelope,
@@ -924,6 +1047,13 @@ def run_review_gate(
                     resumable=False,
                 )
 
+            def _post_invoke_envelope() -> dict:
+                env: dict = {"total_cost_usd": result.envelope.get("total_cost_usd")}
+                diag = result.envelope.get("diagnostics") if isinstance(result.envelope, dict) else None
+                if isinstance(diag, dict) and diag:
+                    env["diagnostics"] = diag
+                return env
+
             if log_error is not None:
                 detail = f"{type(log_error).__name__}: {log_error}"
                 return failure(
@@ -933,7 +1063,7 @@ def run_review_gate(
                     detail,
                     request_prompt,
                     sensitive_values,
-                    {"total_cost_usd": result.envelope.get("total_cost_usd")},
+                    _post_invoke_envelope(),
                     reviewer=reviewer,
                     resumable=False,
                 )
@@ -983,7 +1113,7 @@ def run_review_gate(
                         detail,
                         request_prompt,
                         sensitive_values,
-                        {"total_cost_usd": result.envelope.get("total_cost_usd")},
+                        _post_invoke_envelope(),
                         reviewer=reviewer,
                     )
             try:
@@ -997,7 +1127,7 @@ def run_review_gate(
                     detail,
                     request_prompt,
                     sensitive_values,
-                    {"total_cost_usd": result.envelope.get("total_cost_usd")},
+                    _post_invoke_envelope(),
                     reviewer=reviewer,
                 )
             return finish(result)

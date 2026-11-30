@@ -13,9 +13,9 @@
 
 ## 2.5.1 - 2026-11-30
 
-- `scripts/common.py` 新增共享 stderr 进展事件契约 `emit_review_progress(...)`（`status="review_progress"`，支持 `init` / `step_update` / `heartbeat` / `result`，严格脱敏且 `allow_nan=False`，供 `to_agy` 率先启用及 `to_codex`/`to_claude`/`to_grok` 后续复用），同时扩展 `fail_closed(...)` / `gate_failure_result(...)` 在失败 handoff 中可选输出脱敏 `## Execution diagnostics` JSON 块（缺省保持原有格式不变）。
-- `scripts/to_agy.py` 增量解析 `stream-json` stdout（不改变最终 stdout 单行 JSON 契约）：实时向 stderr 输出脱敏 `review_progress` 事件（对高频重复 `text_delta` `step_update` 去重节流，且绝不输出模型正文），并在静默等待期间每 30 秒输出 `heartbeat`（POSIX 非阻塞循环 + Windows 分片等待），便于调用方区分启动/MCP 阻塞（`step_count=0`）与正常工具调用或深度思考（`step_count>0`）。
-- `scripts/to_agy.py` 所有非成功结果与 fail-closed handoff 均记录结构化失败诊断（`phase`: `before_init` / `waiting_first_step` / `in_progress` / `after_terminal_result`、`step_update_count`、`last_step_*`、`last_tool_name`、`elapsed_seconds`、`seconds_since_last_event`、`interrupted`、`finished_reason`、`agy_error`（解析 stderr `AGY_ERROR:` JSON）及 `agy_log_path`），并新增可选、按次生效（不绑定续跑指纹）的 `--log-file <path>` 透传参数与 `--help` 预检。
+- `scripts/common.py` 新增共享 stderr 进展事件契约 `emit_review_progress(...)`（`status="review_progress"`，支持 `init` / `step_update` / `heartbeat` / `result`，严格脱敏且 `allow_nan=False`，供 `to_agy` 率先启用及 `to_codex`/`to_claude`/`to_grok` 后续复用），补充代理 URL 用户信息与大小写无关敏感 UUID 脱敏；扩展 `fail_closed(...)` / `gate_failure_result(...)` 在失败 handoff 中可选输出单次脱敏、Unicode 安全转义且容错降级的 `## Execution diagnostics` JSON 块（缺省保持原有格式不变），并在 `run_review_gate` 的后置失败路径（续跑状态/成本日志/持久化/计数提交失败）完整保留诊断信息。
+- `scripts/to_agy.py` 增量解析 `stream-json` stdout（不改变最终 CLI stdout 固定字段单行 JSON 契约）：通过有界非阻塞可丢弃队列向 stderr 输出脱敏 `review_progress` 事件（对高频重复 `text_delta` `step_update` 去重节流，绝不输出模型正文，也不因 stderr 背压拖延超时），并在静默等待期间按最近进展时间对齐 30 秒 `heartbeat`（POSIX 非阻塞循环 + Windows 对齐分片等待），便于调用方区分启动/MCP 阻塞（`step_count=0`）与正常工具调用或深度思考（`step_count>0`）。
+- `scripts/to_agy.py` 在子进程启动后的所有非成功结果与 fail-closed handoff 均记录结构化失败诊断（`phase`: `before_init` / `waiting_first_step` / `in_progress` / `after_terminal_result`、`step_update_count`、`last_step_*`、`last_tool_name`、`elapsed_seconds`、`seconds_since_last_event`、`interrupted`、`finished_reason`、`agy_error`（解析 stderr `AGY_ERROR:` JSON）及 `agy_log_path`；执行前拒绝无执行诊断），并新增可选、按次生效（不绑定续跑指纹）的 `--log-file <path>` 透传参数与 `--help` 预检。
 
 ## 2.5.0 - 2026-11-27
 

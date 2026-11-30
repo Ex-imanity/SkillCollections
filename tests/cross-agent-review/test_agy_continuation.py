@@ -1590,6 +1590,303 @@ class AgyContinuationTests(unittest.TestCase):
         self.assertEqual(0, completed.returncode)
         self.assertGreaterEqual(ticks["n"], 2)
 
+    def test_r1_unhashable_result_status_fails_closed_normal_and_timeout(self) -> None:
+        # 1) Normal exit with dict/list result.status MUST NOT raise TypeError; must fail closed cleanly.
+        for bad_status in ({"nested": "dict"}, ["list-status"]):
+            payload = _init_line(SESSION) + (
+                json.dumps({
+                    "event": "result",
+                    "result": {"conversation_id": SESSION, "status": bad_status, "error": "boom"},
+                }) + "\n"
+            ).encode("utf-8")
+            gid = f"gate-unhash-{type(bad_status).__name__}"
+            res = self.call(
+                gate_id=gid,
+                artifact_key=f"art-{gid}",
+                runner=lambda argv, payload=payload, **kw: subprocess.CompletedProcess(argv, 1, payload, b""),
+            )
+            self.assertEqual("other_error", res.status)
+            self.assertTrue(Path(res.envelope["handoff_path"]).is_file())
+            self.assertIn("diagnostics", res.envelope)
+            state = json.loads(Path(res.envelope["continuation_state_path"]).read_text(encoding="utf-8"))
+            self.assertNotEqual("running", state["state"])
+
+        # 2) TimeoutExpired with dict result.status MUST also fail closed without TypeError.
+        timeout_payload = _init_line(SESSION) + (
+            json.dumps({
+                "event": "result",
+                "result": {"conversation_id": SESSION, "status": {"bad": True}, "error": "boom"},
+            }) + "\n"
+        ).encode("utf-8")
+        res_to = self.call(
+            gate_id="gate-unhash-timeout",
+            artifact_key="art-unhash-timeout",
+            runner=lambda argv, **kw: (_ for _ in ()).throw(
+                subprocess.TimeoutExpired(argv, kw["timeout"], output=timeout_payload, stderr=b"")
+            ),
+        )
+        self.assertEqual("other_error", res_to.status)
+        self.assertTrue(Path(res_to.envelope["handoff_path"]).is_file())
+        self.assertIn("diagnostics", res_to.envelope)
+        state_to = json.loads(Path(res_to.envelope["continuation_state_path"]).read_text(encoding="utf-8"))
+        self.assertNotEqual("running", state_to["state"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX real-subprocess stderr backpressure regression")
+    def test_r1_blocked_stderr_does_not_extend_timeout_and_windows_heartbeat_aligns(self) -> None:
+        # 1) Slow/blocking stderr MUST NOT push a 0.15s POSIX review timeout past deadline (~0.55s+).
+        script = self.root / "slow_stderr_child.py"
+        script.write_text(
+            "import json, sys, time\n"
+            "sys.stdin.read()\n"
+            f"print(json.dumps({{'event': 'init', 'conversation_id': '{SESSION}'}}), flush=True)\n"
+            "print(json.dumps({'event': 'step_update', 'step_update': {'step_index': 1, 'state': 'ACTIVE', 'step_type': 'tool', 'tool_name': 'read_file'}}), flush=True)\n"
+            "time.sleep(5)\n",
+            encoding="utf-8",
+        )
+
+        class BlockingStderr:
+            def write(self, data: str) -> int:
+                if "review_progress" in data:
+                    time.sleep(0.45)
+                return len(data)
+            def flush(self) -> None:
+                pass
+
+        t0 = time.monotonic()
+        with mock.patch.object(to_agy.shutil, "which", return_value=sys.executable), \
+                mock.patch.object(to_agy, "build_agy_command", return_value=[sys.executable, str(script)]), \
+                contextlib.redirect_stderr(BlockingStderr()):
+            res = to_agy.agy_review_gate(
+                request_prompt="Review.",
+                cd=str(self.root),
+                handoff_dir=str(self.root / "handoffs"),
+                marker_path=str(self.root / "backpressure-rounds.json"),
+                gate_id="gate-backpressure",
+                artifact_key="art-backpressure",
+                cost_log_path=str(self.root / "backpressure-cost.jsonl"),
+                output_path=str(self.root / "backpressure-review.md"),
+                settings_path=str(self.root / "absent"),
+                timeout_seconds=0.15,
+                artifact_paths=[str(self.artifact)],
+                agy_home=str(self.agy_home),
+            )
+        elapsed = time.monotonic() - t0
+        self.assertEqual("timeout", res.status)
+        self.assertLess(elapsed, 0.38, f"blocked stderr extended 0.15s timeout to {elapsed:.3f}s")
+
+        # 2) Windows heartbeat wait slice MUST align to last progress event (wake at t=31, not t=60).
+        class WindowsOS:
+            name = "nt"
+            def __getattr__(self, name):
+                return getattr(os, name)
+
+        fake_now = [0.0]
+        step_emitted = threading.Event()
+        wait_timeouts: list[float] = []
+
+        class TimedStdout:
+            def __init__(self) -> None:
+                self._step = 0
+            def read(self, _n=-1):
+                if self._step == 0:
+                    self._step = 1
+                    return _init_line(SESSION)
+                if self._step == 1:
+                    self._step = 2
+                    step_emitted.wait(timeout=2.0)
+                    return (
+                        json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "read_file"}})
+                        + "\n"
+                    ).encode("utf-8")
+                return b""
+            def close(self):
+                pass
+
+        class EmptyPipe:
+            def read(self, _n=-1):
+                return b""
+            def close(self):
+                pass
+
+        class OkStdin:
+            def write(self, data):
+                return len(data)
+            def close(self):
+                pass
+
+        def fake_wait(timeout=None):
+            wait_timeouts.append(float(timeout))
+            if len(wait_timeouts) == 1:
+                fake_now[0] = 1.0
+                step_emitted.set()
+                time.sleep(0.03)  # let reader thread feed step_update at fake_now=1.0
+                fake_now[0] = 30.0
+                raise subprocess.TimeoutExpired(["agy"], timeout)
+            if len(wait_timeouts) == 2:
+                fake_now[0] += float(timeout)
+                raise subprocess.TimeoutExpired(["agy"], timeout)
+            return 0
+
+        proc = mock.MagicMock()
+        proc.pid = 777799
+        proc.returncode = 0
+        proc.stdin = OkStdin()
+        proc.stdout = TimedStdout()
+        proc.stderr = EmptyPipe()
+        proc.wait.side_effect = fake_wait
+
+        stderr_buf = io.StringIO()
+        with mock.patch.object(to_agy, "os", WindowsOS()), \
+                mock.patch.object(to_agy.time, "monotonic", side_effect=lambda: fake_now[0]), \
+                mock.patch.object(to_agy, "HEARTBEAT_INTERVAL_SECONDS", 30.0), \
+                mock.patch.object(to_agy.subprocess, "Popen", return_value=proc), \
+                contextlib.redirect_stderr(stderr_buf):
+            res_win = to_agy.run_agy_review(
+                ["agy"],
+                timeout_seconds=100.0,
+                prompt="Review.",
+                cwd=str(self.root),
+                progress_context={
+                    "gate_id": "gate-win-align",
+                    "artifact_key": "art-win-align",
+                    "attempt": 1,
+                },
+            )
+        self.assertGreaterEqual(len(wait_timeouts), 2)
+        self.assertLessEqual(wait_timeouts[1], 2.0, f"expected aligned ~1s wait slice, got {wait_timeouts}")
+        self.assertIn('"event": "heartbeat"', stderr_buf.getvalue())
+
+    def test_r1_proxy_creds_uppercase_uuid_and_post_invoke_failure_diagnostics(self) -> None:
+        # 1) Proxy credentials in HTTPS_PROXY MUST be redacted from tool_name and AGY_ERROR.
+        proxy_url = "http://alice:ProxySecret987@proxy.example.com:8080"
+        stderr_err = (
+            f'AGY_ERROR: {{"short_error":"proxy fail via {proxy_url} (ProxySecret987)",'
+            '"status":"UNAVAILABLE","retryable":true,"reason":"proxy_error"}\n'
+        ).encode("utf-8")
+        out_bytes = _init_line(SESSION) + (
+            json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": f"fetch-{proxy_url}"}})
+            + "\n"
+        ).encode("utf-8")
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": proxy_url}):
+            res_proxy = self.call(
+                gate_id="gate-proxy-redact",
+                artifact_key="art-proxy-redact",
+                runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 1, out_bytes, stderr_err),
+            )
+        handoff_proxy = Path(res_proxy.envelope["handoff_path"]).read_text(encoding="utf-8")
+        self.assertNotIn("ProxySecret987", handoff_proxy)
+        self.assertNotIn("alice:ProxySecret987", handoff_proxy)
+
+        # 2) Uppercase conversation_id matching lowercase GEMINI_API_KEY UUID MUST be rejected everywhere.
+        upper_sid = SESSION.upper()
+        upper_stream = _init_line(upper_sid) + _result_line(upper_sid)
+        stderr_buf = io.StringIO()
+        cost_upper = self.root / "cost-upper.jsonl"
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": SESSION.lower()}), \
+                contextlib.redirect_stderr(stderr_buf):
+            res_upper = self.call(
+                gate_id="gate-upper-sid",
+                artifact_key="art-upper-sid",
+                cost_log_path=str(cost_upper),
+                runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, upper_stream, b""),
+            )
+        self.assertEqual("provenance_failure", res_upper.status)
+        self.assertIsNone(res_upper.envelope.get("session_id"))
+        self.assertNotIn(upper_sid, stderr_buf.getvalue())
+        self.assertNotIn(upper_sid, cost_upper.read_text(encoding="utf-8"))
+        self.assertNotIn(upper_sid, Path(res_upper.envelope["handoff_path"]).read_text(encoding="utf-8"))
+
+        # 3) Post-invoke failures MUST retain Execution diagnostics:
+        # 3a) Resumed segment returning different UUID -> decorate() flips success to provenance_failure.
+        self.timeout = True
+        first = self.call(gate_id="gate-post-diag", artifact_key="art-post-diag")
+        self.assertEqual("timeout", first.status)
+        self.history.parent.mkdir(parents=True, exist_ok=True)
+        self.history.write_bytes(b"SQLite format 3\x00dummy")
+        diff_stream = _init_line(OTHER_SESSION) + _result_line(OTHER_SESSION)
+        res_diff = self.call(
+            gate_id="gate-post-diag",
+            artifact_key="art-post-diag",
+            resume=True,
+            runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, diff_stream, b""),
+        )
+        self.assertEqual("provenance_failure", res_diff.status)
+        self.assertIn("diagnostics", res_diff.envelope)
+        self.assertIn("## Execution diagnostics", Path(res_diff.envelope["handoff_path"]).read_text(encoding="utf-8"))
+
+        # 3b) cost_log_failure (cost_log_path is a directory) preserves diagnostics.
+        bad_cost_dir = self.root / "bad-cost-dir"
+        bad_cost_dir.mkdir()
+        res_cost_fail = self.call(
+            gate_id="gate-cost-diag",
+            artifact_key="art-cost-diag",
+            cost_log_path=str(bad_cost_dir),
+            runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, _init_line(SESSION) + _result_line(SESSION), b""),
+        )
+        self.assertEqual("cost_log_failure", res_cost_fail.status)
+        self.assertIn("diagnostics", res_cost_fail.envelope)
+        self.assertIn("## Execution diagnostics", Path(res_cost_fail.envelope["handoff_path"]).read_text(encoding="utf-8"))
+
+        # 3c) persistence_failure (output_path is a directory) preserves diagnostics.
+        bad_out_dir = self.root / "bad-out-dir"
+        bad_out_dir.mkdir()
+        res_persist_fail = self.call(
+            gate_id="gate-persist-diag",
+            artifact_key="art-persist-diag",
+            output_path=str(bad_out_dir),
+            runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, _init_line(SESSION) + _result_line(SESSION), b""),
+        )
+        self.assertEqual("persistence_failure", res_persist_fail.status)
+        self.assertIn("diagnostics", res_persist_fail.envelope)
+        self.assertIn("## Execution diagnostics", Path(res_persist_fail.envelope["handoff_path"]).read_text(encoding="utf-8"))
+
+        # 3d) continuation_state_failure (finish() raises OSError) preserves diagnostics.
+        with mock.patch.object(to_agy._AgyContinuation, "finish", side_effect=OSError("disk full")):
+            res_fin_fail = self.call(
+                gate_id="gate-finish-diag",
+                artifact_key="art-finish-diag",
+                runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, _init_line(SESSION) + _result_line(SESSION), b""),
+            )
+        self.assertEqual("continuation_state_failure", res_fin_fail.status)
+        self.assertIn("diagnostics", res_fin_fail.envelope)
+        self.assertIn("## Execution diagnostics", Path(res_fin_fail.envelope["handoff_path"]).read_text(encoding="utf-8"))
+
+    def test_r1_huge_int_diagnostics_and_drained_event_alignment(self) -> None:
+        # 1) Huge int elapsed/since_last MUST normalize to None without OverflowError.
+        diag = to_agy._build_failure_diagnostics(
+            None,
+            elapsed_seconds=10**400,
+            tracker_snapshot={
+                "init_received": True,
+                "result_received": False,
+                "step_update_count": 1,
+                "last_event_type": "step_update",
+                "seconds_since_last_event": 10**400,
+            },
+        )
+        self.assertIsNone(diag["elapsed_seconds"])
+        self.assertIsNone(diag["seconds_since_last_event"])
+
+        # 2) If parsed saw newer events than tracker observed, seconds_since_last_event MUST be None (not stale).
+        parsed = to_agy.parse_agy_stream(
+            _init_line(SESSION)
+            + (json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "tool", "tool_name": "read_file"}}) + "\n").encode()
+            + (json.dumps({"event": "step_update", "step_update": {"step_index": 2, "state": "ACTIVE", "step_type": "tool", "tool_name": "grep"}}) + "\n").encode()
+        )
+        diag_stale = to_agy._build_failure_diagnostics(
+            parsed,
+            elapsed_seconds=10.0,
+            tracker_snapshot={
+                "init_received": True,
+                "result_received": False,
+                "step_update_count": 1,
+                "last_event_type": "step_update",
+                "seconds_since_last_event": 9.5,
+            },
+        )
+        self.assertEqual(2, diag_stale["step_update_count"])
+        self.assertIsNone(diag_stale["seconds_since_last_event"])
+
 
 if __name__ == "__main__":
     unittest.main()
