@@ -18,38 +18,30 @@ never make real model calls.
 from __future__ import annotations
 
 import argparse
-import collections
-import errno
-import io
 import json
 import math
 import os
 import re
-import selectors
 import shutil
-import signal
 import subprocess
-import sys
-import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 from uuid import UUID
 
 from .continuation import ReviewContinuation
+from .review_progress import LiveReviewProgress
+from .review_subprocess import ReviewProcessError, run_streaming_subprocess
 
 from .common import (
     DEFAULT_SETTINGS_PATH,
     MODEL_FLAG,
     ReviewResult,
     _FIXED_DIAGNOSTICS_ENUMS,
-    _find_underlying_posix_fd,
     _is_sensitive_session_id,
     _known_sensitive_values,
     _redact_sensitive_text,
-    _try_nonblocking_posix_fd_write,
     build_reviewer_prompt,
-    emit_review_progress,
     gate_failure_result as _gate_failure_result,
     has_review_verdict,
     run_review_gate,
@@ -319,6 +311,16 @@ def _extract_step_update_fields(obj: dict) -> tuple:
     return s_idx, s_type, s_state, s_tool
 
 
+def _merge_step_fields(previous: tuple, update: tuple) -> tuple:
+    """Carry omitted fields across updates for the same step only."""
+    step_index, step_type, _, _ = update
+    if step_index is not None and step_index != previous[0]:
+        return update
+    if step_type is not None and previous[1] is not None and step_type != previous[1]:
+        return update
+    return tuple(new if new is not None else old for old, new in zip(previous, update))
+
+
 def _extract_usage(usage_obj: object) -> Optional[dict]:
     if not isinstance(usage_obj, dict):
         return None
@@ -397,10 +399,7 @@ def parse_agy_stream(raw_stdout: Any, *, allow_trailing_truncation: bool = False
     drift_hints: set = set()
     step_update_count = 0
     last_event_type: Optional[str] = None
-    last_step_index: Optional[int] = None
-    last_step_type: Optional[str] = None
-    last_step_state: Optional[str] = None
-    last_tool_name: Optional[str] = None
+    last_step: tuple = (None, None, None, None)
 
     last_pos = len(segments) - 1
     for idx, (line_bytes, terminated) in enumerate(segments):
@@ -460,15 +459,7 @@ def parse_agy_stream(raw_stdout: Any, *, allow_trailing_truncation: bool = False
                 malformed_events += 1
         elif ev_name == "step_update":
             step_update_count += 1
-            s_idx, s_type, s_state, s_tool = _extract_step_update_fields(obj)
-            if s_idx is not None:
-                last_step_index = s_idx
-            if s_type is not None:
-                last_step_type = s_type
-            if s_state is not None:
-                last_step_state = s_state
-            if s_tool is not None:
-                last_tool_name = s_tool
+            last_step = _merge_step_fields(last_step, _extract_step_update_fields(obj))
         elif ev_name == "result":
             total_result_events += 1
             if result_index is None:
@@ -496,10 +487,10 @@ def parse_agy_stream(raw_stdout: Any, *, allow_trailing_truncation: bool = False
         "drift_hints": sorted(drift_hints),
         "step_update_count": step_update_count,
         "last_event_type": last_event_type,
-        "last_step_index": last_step_index,
-        "last_step_type": last_step_type,
-        "last_step_state": last_step_state,
-        "last_tool_name": last_tool_name,
+        "last_step_index": last_step[0],
+        "last_step_type": last_step[1],
+        "last_step_state": last_step[2],
+        "last_tool_name": last_step[3],
     }
 
 
@@ -711,255 +702,44 @@ def _build_failure_diagnostics(
     }
 
 
-def _stream_uses_direct_emit(stream: Any) -> bool:
-    if isinstance(stream, (io.StringIO, io.BytesIO)):
-        return True
-    return _find_underlying_posix_fd(stream) is not None
-
-
-class _AgyProgressTracker:
-    """Thread-safe incremental NDJSON observer with non-blocking droppable stderr emission."""
-
-    def __init__(
-        self,
-        *,
-        gate_id: str,
-        artifact_key: str,
-        attempt: int,
-        sensitive_values: Optional[list] = None,
-        continuation_index: Optional[int] = None,
-        start_monotonic: Optional[float] = None,
-    ) -> None:
-        self._lock = threading.Lock()
-        self._cv = threading.Condition(self._lock)
-        self._queue: collections.deque = collections.deque(maxlen=64)
-        self._closed = False
-        self._writer_thread: Optional[threading.Thread] = None
-        self._pending_fd_bytes = bytearray()
-        self._last_fd_stream: Any = None
-        self._gate_id = gate_id
-        self._artifact_key = artifact_key
-        self._attempt = attempt
-        self._sensitive_values = sensitive_values
-        self._continuation_index = continuation_index
-        now = time.monotonic() if start_monotonic is None else float(start_monotonic)
-        self._start_monotonic = now
-        self._last_emit_monotonic = now
-        self._last_event_monotonic: Optional[float] = None
-        self._buf = bytearray()
-        self._discarding_oversized_line = False
-        self._total_events = 0
-        self._skipped_oversized_lines = 0
+class _AgyProgressTracker(LiveReviewProgress):
+    def __init__(self, **kwargs) -> None:
+        super().__init__(
+            **kwargs,
+            heartbeat_interval=HEARTBEAT_INTERVAL_SECONDS,
+            max_line_bytes=_MAX_PROGRESS_LINE_BYTES,
+        )
         self._init_received = False
         self._result_received = False
-        self._session_id: Optional[str] = None
-        self._step_update_count = 0
-        self._last_event_type: Optional[str] = None
-        self._last_step_index: Optional[int] = None
-        self._last_step_type: Optional[str] = None
-        self._last_step_state: Optional[str] = None
-        self._last_tool_name: Optional[str] = None
-        self._last_step_sig: Optional[tuple] = None
-        self._last_step_emit_monotonic: float = 0.0
+        self._step: tuple = (None, None, None, None)
+        self._last_step_emit_monotonic: Optional[float] = None
 
-    def _writer_loop(self) -> None:
-        while True:
-            with self._cv:
-                while not self._queue and not self._closed:
-                    self._cv.wait()
-                if not self._queue:
-                    return
-                stream, kwargs = self._queue.popleft()
-            try:
-                emit_review_progress(
-                    self._gate_id,
-                    self._artifact_key,
-                    self._attempt,
-                    stream=stream,
-                    nonblocking=True,
-                    **kwargs,
-                )
-            except Exception:
-                pass
-
-    def _emit_direct_batch(self, direct_batch: list) -> None:
-        for stream, kwargs in direct_batch:
-            try:
-                if _find_underlying_posix_fd(stream) is not None:
-                    self._last_fd_stream = stream
-                emit_review_progress(
-                    self._gate_id,
-                    self._artifact_key,
-                    self._attempt,
-                    stream=stream,
-                    nonblocking=True,
-                    _pending=self._pending_fd_bytes,
-                    **kwargs,
-                )
-            except Exception:
-                pass
-
-    def _flush_pending_fd(self) -> None:
-        if self._pending_fd_bytes and self._last_fd_stream is not None:
-            try:
-                _try_nonblocking_posix_fd_write(
-                    self._last_fd_stream, b"", pending=self._pending_fd_bytes
-                )
-            except Exception:
-                pass
-
-    def _emit_locked(self, event: str, now: float, direct_batch: list) -> None:
-        self._last_emit_monotonic = now
-        if self._closed:
+    def _observe_event(self, obj: dict, now: float, direct_batch: list) -> None:
+        ev_name = obj.get("event")
+        if not isinstance(ev_name, str) or not ev_name:
             return
-        kwargs = {
-            "event": event,
-            "elapsed_seconds": max(0.0, now - self._start_monotonic),
-            "step_count": self._step_update_count,
-            "last_step_type": self._last_step_type,
-            "last_step_state": self._last_step_state,
-            "last_tool_name": self._last_tool_name,
-            "session_id": self._session_id,
-            "sensitive_values": self._sensitive_values,
-            "continuation_index": self._continuation_index,
-        }
-        stream = sys.stderr
-        if _stream_uses_direct_emit(stream):
-            direct_batch.append((stream, kwargs))
-            return
-        self._queue.append((stream, kwargs))
-        if self._writer_thread is None:
-            try:
-                thread = threading.Thread(target=self._writer_loop, daemon=True)
-                thread.start()
-                self._writer_thread = thread
-            except RuntimeError:
-                self._queue.clear()
-                return
-        self._cv.notify()
-
-    def close(self, timeout: float = 0.03) -> None:
-        with self._cv:
-            self._closed = True
-            self._cv.notify_all()
-            thread = self._writer_thread
-        self._flush_pending_fd()
-        if thread is not None:
-            thread.join(timeout=max(0.0, float(timeout)))
-            if thread.is_alive():
-                with self._cv:
-                    self._queue.clear()
-
-    def seconds_until_heartbeat(self) -> float:
-        with self._lock:
-            interval = float(HEARTBEAT_INTERVAL_SECONDS)
-            if not math.isfinite(interval) or interval <= 0:
-                return float("inf")
-            return max(0.0, interval - (time.monotonic() - self._last_emit_monotonic))
-
-    def feed_chunk(self, chunk: bytes) -> None:
-        if not chunk:
-            return
-        direct_batch: list = []
-        with self._lock:
-            completed_lines: list = []
-            pos = 0
-            total = len(chunk)
-            while pos < total:
-                nl = chunk.find(b"\n", pos)
-                if nl == -1:
-                    rem = chunk[pos:]
-                    if not self._discarding_oversized_line:
-                        if len(self._buf) + len(rem) > _MAX_PROGRESS_LINE_BYTES:
-                            self._buf.clear()
-                            self._discarding_oversized_line = True
-                        else:
-                            self._buf.extend(rem)
-                    break
-                piece = chunk[pos:nl]
-                pos = nl + 1
-                if self._discarding_oversized_line:
-                    self._discarding_oversized_line = False
-                    self._skipped_oversized_lines += 1
-                    self._buf.clear()
-                    continue
-                if len(self._buf) + len(piece) > _MAX_PROGRESS_LINE_BYTES:
-                    self._skipped_oversized_lines += 1
-                    self._buf.clear()
-                    continue
-                self._buf.extend(piece)
-                completed_lines.append(bytes(self._buf))
-                self._buf.clear()
-
-            for line_bytes in completed_lines:
-                if line_bytes.endswith(b"\r"):
-                    line_bytes = line_bytes[:-1]
-                if not line_bytes.strip():
-                    continue
-                try:
-                    obj = json.loads(line_bytes.decode("utf-8"))
-                except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                ev_name = obj.get("event")
-                if not isinstance(ev_name, str) or not ev_name:
-                    continue
-                now = time.monotonic()
-                self._total_events += 1
-                self._last_event_monotonic = now
-                self._last_event_type = ev_name
-                if ev_name == "init":
-                    self._init_received = True
-                    conv_id = _validate_uuid(obj.get("conversation_id"))
-                    if conv_id is not None and not _is_sensitive_id(conv_id, self._sensitive_values):
-                        self._session_id = conv_id
-                    self._emit_locked("init", now, direct_batch)
-                elif ev_name == "step_update":
-                    self._step_update_count += 1
-                    s_idx, s_type, s_state, s_tool = _extract_step_update_fields(obj)
-                    if s_idx is not None:
-                        self._last_step_index = s_idx
-                    if s_type is not None:
-                        self._last_step_type = s_type
-                    if s_state is not None:
-                        self._last_step_state = s_state
-                    if s_tool is not None:
-                        self._last_tool_name = s_tool
-                    sig = (s_idx, s_type, s_state, s_tool)
-                    if (
-                        sig != self._last_step_sig
-                        or (now - self._last_step_emit_monotonic) >= PROGRESS_MIN_INTERVAL_SECONDS
-                    ):
-                        self._last_step_sig = sig
-                        self._last_step_emit_monotonic = now
-                        self._emit_locked("step_update", now, direct_batch)
-                elif ev_name == "result":
-                    self._result_received = True
-                    self._emit_locked("result", now, direct_batch)
-        if direct_batch:
-            self._emit_direct_batch(direct_batch)
-
-    def maybe_heartbeat(self) -> None:
-        direct_batch: list = []
-        with self._lock:
-            now = time.monotonic()
-            interval = float(HEARTBEAT_INTERVAL_SECONDS)
-            if math.isfinite(interval) and interval > 0 and (now - self._last_emit_monotonic) >= interval:
-                self._emit_locked("heartbeat", now, direct_batch)
-        if direct_batch:
-            self._emit_direct_batch(direct_batch)
-        else:
-            self._flush_pending_fd()
+        self._record_event(ev_name, now)
+        if ev_name == "init":
+            self._init_received = True
+            conv_id = _validate_uuid(obj.get("conversation_id"))
+            if conv_id is not None and not _is_sensitive_id(conv_id, self._sensitive_values):
+                self._session_id = conv_id
+            self._emit_locked("init", now, direct_batch)
+        elif ev_name == "step_update":
+            self._step_update_count += 1
+            previous = self._step
+            self._step = _merge_step_fields(previous, _extract_step_update_fields(obj))
+            _, self._last_step_type, self._last_step_state, self._last_tool_name = self._step
+            last_emit = self._last_step_emit_monotonic
+            if last_emit is None or self._step != previous or now - last_emit >= PROGRESS_MIN_INTERVAL_SECONDS:
+                self._last_step_emit_monotonic = now
+                self._emit_locked("step_update", now, direct_batch)
+        elif ev_name == "result":
+            self._result_received = True
+            self._emit_locked("result", now, direct_batch)
 
     def snapshot(self) -> dict:
         with self._lock:
-            now = time.monotonic()
-            since_last = (
-                round(max(0.0, now - self._last_event_monotonic), 3)
-                if self._last_event_monotonic is not None
-                else None
-            )
             return {
                 "total_events": self._total_events,
                 "skipped_oversized_lines": self._skipped_oversized_lines,
@@ -967,11 +747,11 @@ class _AgyProgressTracker:
                 "result_received": self._result_received,
                 "step_update_count": self._step_update_count,
                 "last_event_type": self._last_event_type,
-                "last_step_index": self._last_step_index,
+                "last_step_index": self._step[0],
                 "last_step_type": self._last_step_type,
                 "last_step_state": self._last_step_state,
                 "last_tool_name": self._last_tool_name,
-                "seconds_since_last_event": since_last,
+                "seconds_since_last_event": self._seconds_since_last_event(),
             }
 
 
@@ -1128,477 +908,6 @@ class _AgyContinuation(ReviewContinuation):
             raise ValueError("original Antigravity native history is empty; cannot resume this gate")
 
 
-def _safe_close_stream(stream: Any) -> None:
-    if stream is None:
-        return
-    try:
-        stream.close()
-    except OSError:
-        pass
-
-
-def _killpg_strict(pgid: int) -> None:
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
-        return
-    except OSError as exc:
-        if exc.errno == errno.ESRCH:
-            return
-        raise OSError(
-            f"Antigravity POSIX process-group cleanup failed (pgid={pgid}): {exc}"
-        ) from exc
-
-
-def _run_agy_subprocess_posix(
-    argv: list,
-    *,
-    env: Optional[dict],
-    input_bytes: bytes,
-    timeout: float,
-    cwd: Optional[str],
-    on_stdout_chunk: Optional[Callable[[bytes], None]] = None,
-    on_tick: Optional[Callable[[], None]] = None,
-):
-    sel = selectors.DefaultSelector()
-    process = None
-    stdin_stream = None
-    completed_cleanly = False
-    killpg_error: Optional[OSError] = None
-    raising_timeout = False
-    try:
-        process = subprocess.Popen(
-            argv,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-            start_new_session=True,
-            **({"cwd": cwd} if cwd is not None else {}),
-        )
-        stdout_chunks: list = []
-        stderr_chunks: list = []
-        open_readers: set = set()
-        stdin_stream = process.stdin
-        stdin_view = memoryview(input_bytes)
-        stdin_offset = 0
-        stdin_complete = len(input_bytes) == 0
-
-        if stdin_stream is not None:
-            if not input_bytes:
-                _safe_close_stream(stdin_stream)
-                stdin_stream = None
-            else:
-                os.set_blocking(stdin_stream.fileno(), False)
-                sel.register(stdin_stream, selectors.EVENT_WRITE, "stdin")
-
-        for tag, stream in (("stdout", process.stdout), ("stderr", process.stderr)):
-            if stream is not None:
-                os.set_blocking(stream.fileno(), False)
-                sel.register(stream, selectors.EVENT_READ, tag)
-                open_readers.add(tag)
-
-        overall_deadline = time.monotonic() + float(timeout)
-        exit_time: Optional[float] = None
-        drain_deadline: Optional[float] = None
-
-        while True:
-            now = time.monotonic()
-            if exit_time is None and process.poll() is not None:
-                exit_time = now
-                drain_deadline = min(overall_deadline, exit_time + POST_EXIT_DRAIN_SECONDS)
-            if exit_time is not None and not open_readers:
-                break
-            ceiling = drain_deadline if drain_deadline is not None else overall_deadline
-            remaining = ceiling - now
-            if remaining <= 0:
-                break
-            events = sel.select(timeout=min(remaining, 0.05))
-            for key, _mask in events:
-                tag = key.data
-                stream = key.fileobj
-                if tag == "stdin":
-                    broken_pipe = False
-                    try:
-                        written = os.write(stream.fileno(), stdin_view[stdin_offset : stdin_offset + 65536])
-                    except (BlockingIOError, InterruptedError):
-                        continue
-                    except BrokenPipeError:
-                        broken_pipe = True
-                    except OSError as exc:
-                        if exc.errno == errno.EPIPE:
-                            broken_pipe = True
-                        else:
-                            raise OSError(f"Antigravity stdin pipe write failed: {exc}") from exc
-                    if broken_pipe:
-                        sel.unregister(stream)
-                        _safe_close_stream(stream)
-                        stdin_stream = None
-                    else:
-                        if written <= 0:
-                            raise OSError("Antigravity stdin pipe write returned 0 bytes")
-                        stdin_offset += written
-                        if stdin_offset >= len(input_bytes):
-                            stdin_complete = True
-                            sel.unregister(stream)
-                            _safe_close_stream(stream)
-                            stdin_stream = None
-                else:
-                    try:
-                        chunk = os.read(stream.fileno(), 65536)
-                    except (BlockingIOError, InterruptedError):
-                        continue
-                    except OSError as exc:
-                        raise OSError(f"Antigravity {tag} pipe read failed: {exc}") from exc
-                    if not chunk:
-                        sel.unregister(stream)
-                        _safe_close_stream(stream)
-                        open_readers.discard(tag)
-                    elif tag == "stdout":
-                        stdout_chunks.append(chunk)
-                        if on_stdout_chunk is not None:
-                            try:
-                                on_stdout_chunk(chunk)
-                            except Exception:
-                                pass
-                    else:
-                        stderr_chunks.append(chunk)
-            if exit_time is None and on_tick is not None:
-                try:
-                    on_tick()
-                except Exception:
-                    pass
-
-        if exit_time is None and process.poll() is not None:
-            exit_time = time.monotonic()
-
-        if exit_time is not None:
-            if open_readers:
-                # Launcher exited, but a descendant kept stdout/stderr open past drain deadline.
-                try:
-                    _killpg_strict(process.pid)
-                except OSError:
-                    pass
-                raise OSError("Antigravity post-exit pipe drain timed out; descendant held output open")
-            rc = process.wait(timeout=1.0)
-            if not stdin_complete and rc == 0:
-                raise OSError("Antigravity stdin prompt delivery was incomplete before exit 0")
-            completed_cleanly = True
-            return subprocess.CompletedProcess(
-                argv, rc, b"".join(stdout_chunks), b"".join(stderr_chunks)
-            )
-
-        # Timeout path: terminate adapter-owned process group, wait bounded, drain bounded.
-        if stdin_stream is not None:
-            try:
-                sel.unregister(stdin_stream)
-            except KeyError:
-                pass
-            _safe_close_stream(stdin_stream)
-            stdin_stream = None
-
-        try:
-            _killpg_strict(process.pid)
-        except OSError as exc:
-            killpg_error = exc
-            raise
-
-        cleanup_deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
-        try:
-            process.wait(timeout=max(0.01, cleanup_deadline - time.monotonic()))
-        except subprocess.TimeoutExpired as exc:
-            raise OSError("Antigravity timeout cleanup did not terminate owned process") from exc
-
-        while open_readers:
-            rem = cleanup_deadline - time.monotonic()
-            if rem <= 0:
-                break
-            events = sel.select(timeout=min(rem, 0.05))
-            for key, _mask in events:
-                tag = key.data
-                stream = key.fileobj
-                try:
-                    chunk = os.read(stream.fileno(), 65536)
-                except (BlockingIOError, InterruptedError):
-                    continue
-                except OSError as exc:
-                    raise OSError(f"Antigravity timeout drain {tag} pipe read failed: {exc}") from exc
-                if not chunk:
-                    sel.unregister(stream)
-                    _safe_close_stream(stream)
-                    open_readers.discard(tag)
-                elif tag == "stdout":
-                    stdout_chunks.append(chunk)
-                    if on_stdout_chunk is not None:
-                        try:
-                            on_stdout_chunk(chunk)
-                        except Exception:
-                            pass
-                else:
-                    stderr_chunks.append(chunk)
-
-        if open_readers:
-            raise OSError("Antigravity timeout cleanup did not close owned process pipes")
-        if not stdin_complete:
-            raise OSError("Antigravity stdin prompt delivery was incomplete before timeout")
-
-        raising_timeout = True
-        raise subprocess.TimeoutExpired(
-            argv,
-            timeout,
-            output=b"".join(stdout_chunks),
-            stderr=b"".join(stderr_chunks),
-        )
-    finally:
-        # Ensure any I/O, selector, or timeout exit after Popen terminates the
-        # entire owned PGID, even if the direct launcher already exited with 0.
-        if process is not None and not completed_cleanly:
-            try:
-                _killpg_strict(process.pid)
-            except OSError as exc:
-                if killpg_error is None:
-                    killpg_error = exc
-            if process.poll() is None:
-                try:
-                    process.kill()
-                except (ProcessLookupError, OSError):
-                    pass
-                try:
-                    process.wait(timeout=CLEANUP_TIMEOUT_SECONDS)
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
-        for key in list(sel.get_map().values()):
-            try:
-                sel.unregister(key.fileobj)
-            except (KeyError, ValueError):
-                pass
-            _safe_close_stream(key.fileobj)
-        sel.close()
-        _safe_close_stream(stdin_stream)
-        if process is not None:
-            _safe_close_stream(process.stdout)
-            _safe_close_stream(process.stderr)
-        if killpg_error is not None and raising_timeout:
-            raise killpg_error
-
-
-def _run_agy_subprocess_windows(
-    argv: list,
-    *,
-    env: Optional[dict],
-    input_bytes: bytes,
-    timeout: float,
-    cwd: Optional[str],
-    on_stdout_chunk: Optional[Callable[[bytes], None]] = None,
-    on_tick: Optional[Callable[[], None]] = None,
-    next_tick_delay: Optional[Callable[[], float]] = None,
-):
-    process = subprocess.Popen(
-        argv,
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        bufsize=0,
-        **({"cwd": cwd} if cwd is not None else {}),
-    )
-    stdout_chunks: list = []
-    stderr_chunks: list = []
-    read_errors: list = []
-    write_errors: list = []
-    stdin_complete = [len(input_bytes) == 0]
-
-    def _write_stdin() -> None:
-        stream = process.stdin
-        if stream is None:
-            return
-        try:
-            view = memoryview(input_bytes)
-            offset = 0
-            while offset < len(input_bytes):
-                written = stream.write(view[offset : offset + 65536])
-                if not written or written <= 0:
-                    write_errors.append("stdin: zero-byte write")
-                    break
-                offset += written
-            else:
-                stdin_complete[0] = True
-        except BrokenPipeError:
-            pass
-        except OSError as exc:
-            # On Windows, writing to a pipe after the child exits early can raise
-            # EINVAL as well as BrokenPipeError/EPIPE (see CPython subprocess.py).
-            if getattr(exc, "errno", None) not in (errno.EPIPE, errno.EINVAL):
-                write_errors.append(f"stdin: {exc}")
-        finally:
-            _safe_close_stream(stream)
-
-    def _read_pipe(stream: Any, sink: list, tag: str) -> None:
-        if stream is None:
-            return
-        try:
-            while True:
-                chunk = stream.read(65536)
-                if not chunk:
-                    break
-                sink.append(chunk)
-                if tag == "stdout" and on_stdout_chunk is not None:
-                    try:
-                        on_stdout_chunk(chunk)
-                    except Exception:
-                        pass
-        except OSError as exc:
-            read_errors.append(f"{tag}: {exc}")
-
-    def _taskkill_tree() -> bool:
-        try:
-            killer = subprocess.Popen(
-                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return False
-        try:
-            killer.wait(timeout=CLEANUP_TIMEOUT_SECONDS)
-            return killer.returncode == 0
-        except subprocess.TimeoutExpired:
-            try:
-                killer.kill()
-            except OSError:
-                pass
-            try:
-                killer.wait(timeout=1.0)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
-            return False
-
-    def _terminate_bounded() -> bool:
-        cleanup_ok = False
-        try:
-            cleanup_ok = _taskkill_tree()
-        finally:
-            try:
-                process.kill()
-            except (ProcessLookupError, OSError):
-                pass
-            try:
-                process.wait(timeout=CLEANUP_TIMEOUT_SECONDS)
-            except (subprocess.TimeoutExpired, OSError):
-                cleanup_ok = False
-        return cleanup_ok
-
-    writer = threading.Thread(target=_write_stdin, daemon=True)
-    out_reader = threading.Thread(
-        target=_read_pipe, args=(process.stdout, stdout_chunks, "stdout"), daemon=True
-    )
-    err_reader = threading.Thread(
-        target=_read_pipe, args=(process.stderr, stderr_chunks, "stderr"), daemon=True
-    )
-    started_threads: list = []
-    try:
-        for thread in (writer, out_reader, err_reader):
-            thread.start()
-            started_threads.append(thread)
-        if on_tick is None:
-            process.wait(timeout=timeout)
-        else:
-            overall_deadline = time.monotonic() + float(timeout)
-            while True:
-                rem = overall_deadline - time.monotonic()
-                if rem <= 0:
-                    raise subprocess.TimeoutExpired(argv, timeout)
-                if next_tick_delay is not None:
-                    try:
-                        slice_cap = float(next_tick_delay())
-                    except Exception:
-                        slice_cap = float(HEARTBEAT_INTERVAL_SECONDS)
-                    if math.isfinite(slice_cap) and slice_cap <= 0:
-                        try:
-                            on_tick()
-                        except Exception:
-                            pass
-                        try:
-                            slice_cap = float(next_tick_delay())
-                        except Exception:
-                            slice_cap = float(HEARTBEAT_INTERVAL_SECONDS)
-                else:
-                    slice_cap = float(HEARTBEAT_INTERVAL_SECONDS)
-                if not math.isfinite(slice_cap) or slice_cap <= 0:
-                    slice_cap = rem
-                wait_slice = min(rem, slice_cap)
-                try:
-                    process.wait(timeout=wait_slice)
-                    break
-                except subprocess.TimeoutExpired:
-                    if wait_slice >= rem or time.monotonic() >= overall_deadline:
-                        raise
-                    try:
-                        on_tick()
-                    except Exception:
-                        pass
-    except subprocess.TimeoutExpired:
-        cleanup_ok = _terminate_bounded()
-        drain_deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
-        for thread in started_threads:
-            rem = max(0.0, drain_deadline - time.monotonic())
-            thread.join(timeout=rem)
-        threads_done = not any(t.is_alive() for t in started_threads)
-        if threads_done:
-            _safe_close_stream(process.stdout)
-            _safe_close_stream(process.stderr)
-        if not cleanup_ok or not threads_done or read_errors or write_errors or not stdin_complete[0]:
-            # Never call blocking close() on hung Windows pipes; fail closed and release lock.
-            io_errors = read_errors + write_errors
-            if io_errors:
-                detail = "; ".join(io_errors)
-            elif not stdin_complete[0]:
-                detail = "stdin prompt delivery was incomplete before timeout"
-            else:
-                detail = "closure is unverified"
-            raise OSError(f"Antigravity Windows process-tree cleanup/I/O failed: {detail}")
-        raise subprocess.TimeoutExpired(
-            argv,
-            timeout,
-            output=b"".join(stdout_chunks),
-            stderr=b"".join(stderr_chunks),
-        ) from None
-    except BaseException as exc:
-        _terminate_bounded()
-        drain_deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
-        for thread in started_threads:
-            rem = max(0.0, drain_deadline - time.monotonic())
-            thread.join(timeout=rem)
-        if not any(t.is_alive() for t in started_threads):
-            _safe_close_stream(process.stdin)
-            _safe_close_stream(process.stdout)
-            _safe_close_stream(process.stderr)
-        if isinstance(exc, RuntimeError):
-            raise OSError(f"Antigravity Windows I/O thread startup failed: {exc}") from exc
-        raise
-
-    # Normal exit: drain ALL pipe threads (readers + stdin writer) within POST_EXIT_DRAIN_SECONDS.
-    drain_deadline = time.monotonic() + POST_EXIT_DRAIN_SECONDS
-    for thread in started_threads:
-        rem = max(0.0, drain_deadline - time.monotonic())
-        thread.join(timeout=rem)
-    if any(t.is_alive() for t in started_threads):
-        _terminate_bounded()
-        raise OSError("Antigravity post-exit pipe drain timed out; pipe thread stayed active")
-    _safe_close_stream(process.stdout)
-    _safe_close_stream(process.stderr)
-    io_errors = read_errors + write_errors
-    if io_errors:
-        raise OSError(f"Antigravity Windows pipe I/O failed: {'; '.join(io_errors)}")
-    if not stdin_complete[0] and process.returncode == 0:
-        raise OSError("Antigravity stdin prompt delivery was incomplete before exit 0")
-    return subprocess.CompletedProcess(
-        argv, process.returncode, b"".join(stdout_chunks), b"".join(stderr_chunks)
-    )
-
-
 def _run_agy_subprocess(
     argv: list,
     *,
@@ -1613,23 +922,17 @@ def _run_agy_subprocess(
     next_tick_delay: Optional[Callable[[], float]] = None,
 ):
     """Strictly bounded subprocess runner for `agy` (never holds marker lock unboundedly)."""
-    input_bytes = _to_utf8_bytes(input)
-    if os.name == "posix":
-        return _run_agy_subprocess_posix(
-            argv,
-            env=env,
-            input_bytes=input_bytes,
-            timeout=timeout,
-            cwd=cwd,
-            on_stdout_chunk=on_stdout_chunk,
-            on_tick=on_tick,
-        )
-    return _run_agy_subprocess_windows(
+    return run_streaming_subprocess(
         argv,
+        reviewer=_REVIEWER_NAME,
         env=env,
-        input_bytes=input_bytes,
+        input_bytes=_to_utf8_bytes(input),
         timeout=timeout,
         cwd=cwd,
+        platform=os.name,
+        cleanup_timeout=CLEANUP_TIMEOUT_SECONDS,
+        post_exit_drain=POST_EXIT_DRAIN_SECONDS,
+        heartbeat_interval=HEARTBEAT_INTERVAL_SECONDS,
         on_stdout_chunk=on_stdout_chunk,
         on_tick=on_tick,
         next_tick_delay=next_tick_delay,
@@ -1835,6 +1138,8 @@ def run_agy_review(
             1,
         )
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        partial = parse_agy_stream(exc.stdout) if isinstance(exc, ReviewProcessError) else None
+        stderr_text = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc, ReviewProcessError) else ""
         return ReviewResult(
             status="other_error",
             text=None,
@@ -1842,7 +1147,7 @@ def run_agy_review(
                 "error_type": type(exc).__name__,
                 "detail": _redact_and_truncate(str(exc), sensitive_values, 200),
                 "total_cost_usd": None,
-                "diagnostics": _diag(None),
+                "diagnostics": _diag(partial, stderr_text),
             },
             exit_code=1,
         )

@@ -935,7 +935,7 @@ class ModelSelectionTests(unittest.TestCase):
             grok[grok.index("--prompt-file") : grok.index("--prompt-file") + 2],
         )
         self.assertEqual(
-            ["--output-format", "json"],
+            ["--output-format", "streaming-json"],
             grok[grok.index("--output-format") : grok.index("--output-format") + 2],
         )
         self.assertEqual(["--cwd", "/repo"], grok[grok.index("--cwd") : grok.index("--cwd") + 2])

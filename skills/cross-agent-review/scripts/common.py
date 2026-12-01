@@ -609,24 +609,51 @@ _FIXED_DIAGNOSTICS_KEYS = frozenset(
         "finished_reason",
         "agy_error",
         "agy_log_path",
+        "process_exit_code",
+        "mcp_servers_not_connected",
     }
 )
 _FIXED_AGY_ERROR_KEYS = frozenset({"status", "reason", "retryable", "short_error"})
+# Fixed labels from codex-rs/exec/src/exec_events.rs (rust-v0.144.1 and
+# rust-v0.172.0). The observer and field-scoped redaction share this allowlist.
+_CODEX_EVENT_TYPES = frozenset({
+    "thread.started", "turn.started", "turn.completed", "turn.failed",
+    "item.started", "item.updated", "item.completed", "error",
+})
+_CODEX_ITEM_TYPES = frozenset({
+    "agent_message", "reasoning", "command_execution", "file_change",
+    "mcp_tool_call", "collab_tool_call", "web_search", "todo_list", "error",
+})
+# Headless `grok --output-format streaming-json` event types. Labels only;
+# message text, tool arguments, and tool output stay out of progress records.
+_GROK_EVENT_TYPES = frozenset({
+    "available_commands", "end", "error", "plan", "text", "thought",
+    "tool_call", "tool_call_update", "usage",
+})
+# Headless `claude -p --output-format stream-json --verbose` labels: top-level
+# types, plus `system` subtypes. Message text, tool input and tool output stay out.
+_CLAUDE_EVENT_TYPES = frozenset({
+    "assistant", "user", "result", "system", "init", "hook_started", "hook_response",
+    "api_retry", "thinking_tokens", "compact_boundary", "status",
+})
 _FIXED_DIAGNOSTICS_ENUMS = {
     "phase": frozenset({"before_init", "waiting_first_step", "in_progress", "after_terminal_result"}),
-    "last_event_type": frozenset({"init", "step_update", "result"}),
+    "last_event_type": (
+        frozenset({"init", "step_update", "result"})
+        | _CODEX_EVENT_TYPES | _GROK_EVENT_TYPES | _CLAUDE_EVENT_TYPES
+    ),
     "last_step_state": frozenset(
         {"ACTIVE", "DONE", "PENDING", "WAITING", "ERROR", "CANCELED", "INTERRUPTED"}
     ),
-    "last_step_type": frozenset({"tool", "agent_response", "thinking", "user_message"}),
+    "last_step_type": frozenset({"tool", "agent_response", "thinking", "user_message", "plan"}) | _CODEX_ITEM_TYPES,
 }
 
 
-def _find_underlying_posix_fd(
+def _find_underlying_stream_fd(
     stream: Any, _depth: int = 0, _seen: Optional[set] = None
 ) -> Optional[int]:
-    """Return a real POSIX file descriptor backing ``stream`` (directly or wrapped), or None."""
-    if os.name != "posix" or stream is None or _depth > 3:
+    """Return the descriptor backing a direct or wrapped stream, when available."""
+    if stream is None or _depth > 3:
         return None
     if isinstance(stream, (io.StringIO, io.BytesIO)):
         return None
@@ -665,7 +692,7 @@ def _find_underlying_posix_fd(
             if name in globs:
                 candidates.append(globs[name])
     for cand in candidates:
-        found = _find_underlying_posix_fd(cand, _depth + 1, seen)
+        found = _find_underlying_stream_fd(cand, _depth + 1, seen)
         if found is not None:
             return found
     return None
@@ -680,7 +707,7 @@ def _try_nonblocking_posix_fd_write(
     handled (written, partially buffered in ``pending``, or dropped), or False
     when caller should fall back to ``stream.write``.
     """
-    fd = _find_underlying_posix_fd(stream)
+    fd = _find_underlying_stream_fd(stream) if os.name == "posix" else None
     if fd is None:
         return False
     try:
@@ -772,12 +799,12 @@ def emit_review_progress(
     stream: Any = None,
     nonblocking: bool = False,
     _pending: Optional[bytearray] = None,
+    _raw_fd_fallback: bool = False,
 ) -> None:
     """Emit a redacted stderr progress event without changing stdout.
 
-    Shared contract for reviewer adapters (`to_agy`, and future adoption by
-    `to_codex`/`to_claude`/`to_grok`) so callers can distinguish startup stalls
-    (`step_count == 0`) from active tool execution or model reasoning.
+    All streaming reviewer adapters share this contract. The step count
+    describes native events observed so far; heartbeat reports adapter liveness.
     When ``nonblocking=True`` on POSIX real non-regular file descriptors (pipes,
     sockets, char devices — including wrapped fds), enforces a bounded
     single-write cap plus kernel ``O_NONBLOCK`` ``os.write`` with short-write
@@ -830,6 +857,18 @@ def emit_review_progress(
     line = json.dumps(payload, ensure_ascii=True, sort_keys=True, allow_nan=False) + "\n"
     if nonblocking and _try_nonblocking_posix_fd_write(target, line.encode("utf-8"), pending=_pending):
         return
+    if _raw_fd_fallback:
+        fd = _find_underlying_stream_fd(target)
+        if fd is not None:
+            # This runs on the background writer. A blocked raw write cannot
+            # hold the buffered stderr lock used during Python shutdown.
+            remaining = memoryview(line.encode("utf-8"))
+            while remaining:
+                written = os.write(fd, remaining)
+                if written <= 0:
+                    break
+                remaining = remaining[written:]
+            return
     target.write(line)
     target.flush()
 

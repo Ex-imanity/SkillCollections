@@ -19,17 +19,22 @@ import math
 import os
 from pathlib import Path
 import shutil
-import signal
 import subprocess
 import tempfile
+import time
 from typing import Callable, Optional
 from uuid import UUID
 
 from .continuation import ReviewContinuation
+from .review_progress import LiveReviewProgress, ReviewObservation
+from .review_subprocess import ReviewProcessError, decode_output, run_tracked_subprocess
 
 from .common import (
     ReviewResult,
+    _CODEX_EVENT_TYPES,
+    _CODEX_ITEM_TYPES,
     _known_sensitive_values,
+    _redact_sensitive_text,
     fail_closed as _fail_closed,
     gate_failure_result as _gate_failure_result,
     MODEL_FLAG,
@@ -39,6 +44,8 @@ from .common import (
 )
 
 _REVIEWER_NAME = "Codex"
+HEARTBEAT_INTERVAL_SECONDS = 30.0
+PROGRESS_MIN_INTERVAL_SECONDS = 15.0
 
 
 def fail_closed(*args, **kwargs):
@@ -291,7 +298,75 @@ def _collect_drift_hints(event: dict, event_type: object, hints: set) -> None:
                     hints.add(f"{label}:{container_key}.{key}")
 
 
-def _parse_codex_json_stream(stdout: str) -> dict:
+# Map native Codex activity to the shared progress states.
+_ITEM_EVENTS = {"item.started": "ACTIVE", "item.updated": "ACTIVE", "item.completed": "DONE"}
+_TERMINAL_EVENTS = frozenset({_VERIFIED_USAGE_EVENT, "turn.failed"})
+_ACTIVITY_EVENTS = frozenset({"turn.started", *_ITEM_EVENTS})
+
+
+class _CodexObservation(ReviewObservation):
+    """Fold known lifecycle events for diagnostics without accepting new provenance."""
+
+    def observe(self, obj: dict) -> Optional[str]:
+        event_type = obj.get("type")
+        if not isinstance(event_type, str) or event_type not in _CODEX_EVENT_TYPES:
+            return None
+        self.events += 1
+        self.last_event_type = event_type
+        if event_type == _VERIFIED_SESSION_EVENT and _verified_session_id(obj, event_type):
+            self.init_received = True
+            return "init"
+        if event_type in _TERMINAL_EVENTS:
+            self.result_received = True
+            return "result"
+        if event_type in _ACTIVITY_EVENTS:
+            self.step_count += 1
+            item = obj.get("item")
+            item_type = item.get("type") if isinstance(item, dict) else None
+            self.last_step_type = item_type if isinstance(item_type, str) and item_type in _CODEX_ITEM_TYPES else None
+            self.last_step_state = _ITEM_EVENTS.get(event_type)
+            if isinstance(item, dict) and item.get("status") == "failed":
+                self.last_step_state = "ERROR"
+            return "step_update"
+        return None
+
+
+class _CodexProgressTracker(LiveReviewProgress):
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs, heartbeat_interval=HEARTBEAT_INTERVAL_SECONDS)
+        self.observation = _CodexObservation()
+
+    def _observe_event(self, obj: dict, now: float, direct_batch: list) -> None:
+        observation = self.observation
+        previous_count = observation.events
+        progress_event = observation.observe(obj)
+        if observation.events != previous_count:
+            self._record_event(observation.last_event_type, now)
+        if progress_event == "init":
+            session_id = _verified_session_id(obj, observation.last_event_type)
+            try:
+                UUID(session_id)
+            except (ValueError, TypeError, AttributeError):
+                return
+            self._session_id = session_id
+        elif progress_event == "step_update":
+            self._step_update_count = observation.step_count
+            self._last_step_type = observation.last_step_type
+            self._last_step_state = observation.last_step_state
+            item = obj.get("item")
+            item_id = item.get("id") if isinstance(item, dict) else None
+            signature = (observation.last_event_type, self._last_step_type, self._last_step_state, item_id)
+            self._emit_step_throttled(signature, now, direct_batch, PROGRESS_MIN_INTERVAL_SECONDS)
+            return
+        if progress_event is not None:
+            self._emit_locked(progress_event, now, direct_batch)
+
+
+
+
+def _parse_codex_json_stream(
+    stdout: str, observation: Optional[_CodexObservation] = None
+) -> dict:
     """Extract verified provenance from a `codex exec --json` event stream.
 
     Takes the first verified session id and the last verified usage pair (final
@@ -302,16 +377,18 @@ def _parse_codex_json_stream(stdout: str) -> dict:
     observed_types: list = []
     drift_hints: set = set()
     last_usage: Optional[dict] = None
-    for raw in (stdout or "").splitlines():
+    for raw in (stdout or "").split("\n"):
         line = raw.strip()
         if not line:
             continue
         try:
             event = json.loads(line)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             continue
         if not isinstance(event, dict):
             continue
+        if observation is not None:
+            observation.observe(event)
         event_type = event.get("type")
         if isinstance(event_type, str):
             observed_types.append(event_type)
@@ -346,47 +423,27 @@ def _valid_codex_provenance(meta: dict) -> bool:
     )
 
 
-def _run_codex_subprocess(argv: list, *, env: Optional[dict], input: Optional[str],
-                          capture_output: bool, text: bool, timeout: float):
-    """Own the CLI wrapper and native child together across a real timeout."""
-    with subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=text, start_new_session=os.name == "posix") as process:
-        try:
-            stdout, stderr = process.communicate(input=input, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            # npm codex is a Node launcher. subprocess.run kills only that
-            # launcher; SIGKILL cannot be forwarded to its native child.
-            if os.name == "posix":
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            else:  # Windows taskkill includes the launcher tree, unlike kill().
-                try:
-                    cleaned = subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                                             capture_output=True, timeout=5)
-                    if cleaned.returncode != 0:
-                        raise OSError("Codex process-tree cleanup failed; native closure is unverified")
-                except (OSError, subprocess.SubprocessError) as exc:
-                    # A timeout in taskkill is NOT a verified reviewer timeout.
-                    # In particular, a resumed gate must not receive the free
-                    # timeout exemption while its native child may still run.
-                    raise OSError("Codex process-tree cleanup failed; native closure is unverified") from exc
-                finally:
-                    try:
-                        process.kill()
-                    except ProcessLookupError:
-                        pass
-            try:
-                stdout, stderr = process.communicate(timeout=5)
-            except subprocess.TimeoutExpired as exc:
-                # A detached writer means closure is unobservable; do not
-                # offer a resumable timeout or wait indefinitely on its pipe.
-                process.stdout.close()
-                process.stderr.close()
-                raise OSError("Codex timeout cleanup did not close the owned process pipes") from exc
-            raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr) from None
-        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+def _run_codex_subprocess(
+    argv: list,
+    *,
+    env: Optional[dict],
+    input: Optional[str],
+    capture_output: bool,
+    text: bool,
+    timeout: float,
+    tracker: Optional[_CodexProgressTracker] = None,
+):
+    """Own the CLI launcher and native child under a single bounded runner."""
+    return run_tracked_subprocess(
+        argv,
+        reviewer=_REVIEWER_NAME,
+        env=env,
+        input_bytes=(input or "").encode("utf-8"),
+        timeout=timeout,
+        text=text,
+        tracker=tracker,
+        platform=os.name,
+    )
 
 
 def run_codex_review(
@@ -396,6 +453,8 @@ def run_codex_review(
     env: Optional[dict] = None,
     timeout_seconds: float = 600,
     prompt: Optional[str] = None,
+    progress_context: Optional[dict] = None,
+    sensitive_values: Optional[list] = None,
 ) -> ReviewResult:
     """Invoke `codex exec` with instructions on stdin; read the last message.
 
@@ -403,42 +462,71 @@ def run_codex_review(
     the persisted review and cost log carry real provenance instead of
     `unknown`/fake-0 (P1-c). Codex reports no USD, so `total_cost_usd` is None.
     """
+    started = time.monotonic()
+    tracker = None
+    if progress_context:
+        context = dict(progress_context)
+        context.setdefault("sensitive_values", sensitive_values)
+        tracker = _CodexProgressTracker(**context, start_monotonic=started)
+    observation = _CodexObservation()
+
+    def diagnostics(exit_code: Optional[int] = None) -> dict:
+        since = tracker.seconds_since_matching_event(observation) if tracker is not None else None
+        return observation.diagnostics(time.monotonic() - started, since, exit_code)
+
     try:
-        invoke_runner = _run_codex_subprocess if runner is subprocess.run else runner
-        completed = invoke_runner(
-            argv,
-            env=env,
-            input=prompt,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-        )
+        try:
+            invoke_runner = _run_codex_subprocess if runner is subprocess.run else runner
+            runner_kwargs = {"tracker": tracker} if invoke_runner is _run_codex_subprocess and tracker else {}
+            completed = invoke_runner(
+                argv,
+                env=env,
+                input=prompt,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                **runner_kwargs,
+            )
+        finally:
+            if tracker is not None:
+                tracker.close()
     except subprocess.TimeoutExpired as exc:
-        partial = exc.stdout or ""
-        if isinstance(partial, bytes):
-            partial = partial.decode("utf-8", errors="replace")
-        meta = _parse_codex_json_stream(partial)
-        return ReviewResult("timeout", None, {
+        meta = _parse_codex_json_stream(decode_output(exc.stdout), observation)
+        status = "other_error" if observation.result_received else "timeout"
+        detail = (
+            "Codex emitted a terminal turn event but the subprocess timed out"
+            if observation.result_received
+            else "review subprocess timed out; no completed review"
+        )
+        return ReviewResult(status, None, {
             "error_type": "TimeoutExpired", "session_id": meta.get("session_id"),
             "total_cost_usd": None,
-            "detail": "review subprocess timed out; no completed review",
+            "detail": detail,
+            "diagnostics": diagnostics(),
         }, 1)
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, RuntimeError, UnicodeError) as exc:
+        if isinstance(exc, ReviewProcessError):
+            _parse_codex_json_stream(decode_output(exc.stdout), observation)
         return ReviewResult(
             status="other_error",
             text=None,
-            envelope={"error_type": type(exc).__name__, "detail": str(exc), "total_cost_usd": None},
+            envelope={
+                "error_type": type(exc).__name__,
+                "detail": _redact_sensitive_text(str(exc), sensitive_values)[:200],
+                "total_cost_usd": None,
+                "diagnostics": diagnostics(),
+            },
             exit_code=1,
         )
     exit_code = getattr(completed, "returncode", 1)
-    stderr = getattr(completed, "stderr", "") or ""
-    stdout = getattr(completed, "stdout", "") or ""
+    stderr = decode_output(getattr(completed, "stderr", ""))
+    stdout = decode_output(getattr(completed, "stdout", ""))
     try:
         with open(last_message_path, encoding="utf-8") as fh:
             text = fh.read()
-    except OSError:
+    except (OSError, UnicodeError):
         text = None
-    meta = _parse_codex_json_stream(stdout)
+    meta = _parse_codex_json_stream(stdout, observation)
     observed_types = meta.pop("observed_types", [])
     drift_hints = meta.pop("drift_hints", [])
     status = classify_codex(exit_code, text, stderr)
@@ -466,11 +554,12 @@ def run_codex_review(
             f"observed event types={seen or 'none'}{hint}"
         )
     else:
-        detail = stderr[:200]
+        detail = _redact_sensitive_text(stderr, sensitive_values)[:200]
     envelope = {
         "detail": detail,
         "session_id": meta.get("session_id"),
         "usage": meta.get("usage"),
+        "diagnostics": diagnostics(exit_code),
         "total_cost_usd": None,  # Codex reports token usage, not USD; never fake 0.
     }
     return ReviewResult(
@@ -512,7 +601,7 @@ def codex_review_gate(
     even if it fails, preventing unbounded retries. The subprocess uses the
     same unattended full-access execution contract as the Claude direction.
     """
-    sensitive_values = _known_sensitive_values(settings_path, None)
+    sensitive_values = _known_sensitive_values(settings_path, os.environ)
     try:
         requested_model = validate_requested_model(model)
         if (not isinstance(timeout_seconds, (int, float)) or isinstance(timeout_seconds, bool)
@@ -593,6 +682,13 @@ def codex_review_gate(
             runner=runner,
             timeout_seconds=timeout_seconds,
             prompt=payload.get("prompt"),
+            progress_context={
+                "gate_id": gate_id,
+                "artifact_key": artifact_key,
+                "attempt": continuation.data["attempt"],
+                "continuation_index": continuation.data["continuation"] if resume else None,
+            },
+            sensitive_values=sensitive_values,
         )
 
     def cleanup(state: object) -> None:

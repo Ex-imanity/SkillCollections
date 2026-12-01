@@ -11,6 +11,16 @@
 
 规则：不是每个 commit 都要升版本，但每次升版本必须在此留下条目。
 
+## 2.6.0 - 2026-12-01
+
+- Codex 在运行中通过 stderr 输出脱敏 JSONL 进展。线程建立、回合或条目活动、静默 heartbeat 和回合终态沿用共享事件格式。失败交接文件记录最后观察到的阶段、事件、活动计数、时间及可用的退出码。原会话续跑适用于尚无终态的超时。
+- Antigravity 的步骤编号或类型切换时同步更新步骤字段。子进程清理失败时，交接诊断保留已读到的完整终态、`finished_reason` 和脱敏后的 `AGY_ERROR`。
+- Codex、ClaudeCode、Antigravity 和 Grok 共用有界子进程读取、进程组清理和进展传输。Windows 的退出后管道排空受评审时限约束，后台 stderr 写入对真实文件描述符使用原始 I/O。最终 stdout 继续返回单条结果 JSON。
+- 固定 Codex 事件与步骤枚举在进展和交接中保持原值。agy 在首条步骤更新缺少可显示字段时仍发出进展。Codex 子进程包装器按 `text` 返回字符串或字节。
+- Grok 使用 `--output-format streaming-json` 在运行中输出脱敏进展。首条原生事件映射为 `init`，工具、思考、文本、计划和 usage 边界映射为活动，`end` / `error` 映射为终态。成功判定仍使用归约后的 `text`、`sessionId`、`usage` 和 `stopReason`。失败交接记录最后观察到的阶段。静默期间输出 heartbeat。
+- ClaudeCode 改用 `--output-format stream-json --verbose`，在运行中输出脱敏进展。`init` 前的 hook 事件只计为事件；`system`/`init` 映射为 `init`，仅当会话 ID 等于适配器指定的 UUID 时才写入进展；`assistant`/`user` 消息中的工具调用、工具结果、思考和文本块各计一次活动，只记录工具名。最后一条 `result` 事件作为分类信封，字段与 `--output-format json` 一致。失败交接记录最后观察到的阶段和 `init` 时未连接的 MCP 服务（`name:status`，名称不是 `[A-Za-z0-9_.-]` 或状态未知时记为 `?`）；看到 `result` 后才超时不提供续跑；没有 `result` 时以脱敏后的 CLI stderr 作为失败详情。子进程改由共享有界读取运行，超时在 POSIX 上清理进程组，在 Windows 上清理进程树。help 预检要求支持 `stream-json`，否则在预约 attempt 前失败。
+- 共享观察基类 `ReviewObservation`、步骤节流、静默时长匹配和 `run_tracked_subprocess` 收进 `review_progress.py` / `review_subprocess.py`，Codex 与 Grok 改为复用。Codex 失败诊断新增恒为空的 `last_tool_name` 字段。
+
 ## 2.5.1 - 2026-11-30
 
 - `scripts/common.py` 新增共享 stderr 进展事件契约 `emit_review_progress(...)`（`status="review_progress"`，支持 `init` / `step_update` / `heartbeat` / `result`，严格脱敏且 `allow_nan=False`，供 `to_agy` 率先启用及 `to_codex`/`to_claude`/`to_grok` 后续复用），补充代理 URL 用户信息与大小写无关敏感 UUID 脱敏；扩展 `fail_closed(...)` / `gate_failure_result(...)` 在失败 handoff 中可选输出单次脱敏、Unicode 安全转义且容错降级的 `## Execution diagnostics` JSON 块（缺省保持原有格式不变），并在 `run_review_gate` 的后置失败路径（续跑状态/成本日志/持久化/计数提交失败）完整保留诊断信息。

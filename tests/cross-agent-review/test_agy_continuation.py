@@ -18,7 +18,7 @@ from unittest import mock
 SKILL_DIR = Path(__file__).resolve().parents[2] / "skills" / "cross-agent-review"
 sys.path.insert(0, str(SKILL_DIR))
 
-from scripts import common, to_agy
+from scripts import common, review_subprocess, to_agy
 
 
 SESSION = "f7965130-c060-4181-abcf-4fadb1054401"
@@ -439,7 +439,7 @@ class AgyContinuationTests(unittest.TestCase):
             "pathlib.Path(sys.argv[1]).touch()\n",
             encoding="utf-8",
         )
-        orig_selector = to_agy.selectors.DefaultSelector
+        orig_selector = review_subprocess.selectors.DefaultSelector
 
         class FailingSelector:
             def __init__(self):
@@ -455,7 +455,7 @@ class AgyContinuationTests(unittest.TestCase):
             def select(self, timeout=None):
                 raise OSError("injected selector failure")
 
-        with mock.patch.object(to_agy.selectors, "DefaultSelector", FailingSelector):
+        with mock.patch.object(review_subprocess.selectors, "DefaultSelector", FailingSelector):
             io_res = to_agy.run_agy_review(
                 [sys.executable, str(io_script), str(io_marker)],
                 timeout_seconds=2.0,
@@ -478,7 +478,7 @@ class AgyContinuationTests(unittest.TestCase):
             "sys.exit(0)\n",
             encoding="utf-8",
         )
-        orig_selector2 = to_agy.selectors.DefaultSelector
+        orig_selector2 = review_subprocess.selectors.DefaultSelector
 
         class PostExitFailingSelector:
             def __init__(self):
@@ -499,7 +499,7 @@ class AgyContinuationTests(unittest.TestCase):
                     raise OSError("injected post-launcher-exit selector failure")
                 return self._inner.select(timeout=timeout)
 
-        with mock.patch.object(to_agy.selectors, "DefaultSelector", PostExitFailingSelector):
+        with mock.patch.object(review_subprocess.selectors, "DefaultSelector", PostExitFailingSelector):
             early_res = to_agy.run_agy_review(
                 [sys.executable, str(launcher_script), str(desc_marker)],
                 timeout_seconds=2.0,
@@ -882,7 +882,7 @@ class AgyContinuationTests(unittest.TestCase):
                     "Popen",
                     side_effect=lambda argv, **kw: killer_proc if argv and argv[0] == "taskkill" else thr_proc,
                 ), \
-                mock.patch.object(to_agy.threading, "Thread", SecondStartFailThread), \
+                mock.patch.object(review_subprocess.threading, "Thread", SecondStartFailThread), \
                 mock.patch.object(to_agy.shutil, "which", return_value="/opt/bin/agy"), \
                 contextlib.redirect_stderr(io.StringIO()):
             res_b = to_agy.agy_review_gate(
@@ -1411,6 +1411,63 @@ class AgyContinuationTests(unittest.TestCase):
             and e.get("last_step_state") == "ACTIVE"
         ]
         self.assertEqual(1, len(active_resp_events))
+        self.assertNotIn("last_tool_name", active_resp_events[0])
+
+    def test_first_empty_step_update_is_emitted_and_duplicates_are_throttled(self):
+        stderr = io.StringIO()
+        with mock.patch.object(to_agy.time, "monotonic", return_value=1.0), contextlib.redirect_stderr(stderr):
+            tracker = to_agy._AgyProgressTracker(gate_id="gate", artifact_key="artifact", attempt=1)
+            try:
+                tracker.feed_chunk(b'{"event":"step_update","step_update":{}}\n' * 2)
+            finally:
+                tracker.close()
+        events = [json.loads(line) for line in stderr.getvalue().splitlines()]
+        self.assertEqual(["step_update"], [event["event"] for event in events])
+        self.assertEqual(1, events[0]["step_count"])
+
+    def test_sparse_step_updates_only_inherit_fields_from_the_same_step(self):
+        steps = [
+            {"step_index": 2, "state": "ACTIVE", "tool_name": "read_file"},
+            {"step_index": 2, "step_type": "tool"},
+            {"step_type": "agent_response"},
+        ]
+        raw = _init_line()
+        for index, step in enumerate(steps):
+            raw += (json.dumps({"event": "step_update", "step_update": step}) + "\n").encode()
+            if index == 1:
+                parsed = to_agy.parse_agy_stream(raw)
+                self.assertEqual("ACTIVE", parsed["last_step_state"])
+                self.assertEqual("read_file", parsed["last_tool_name"])
+        parsed = to_agy.parse_agy_stream(raw)
+        self.assertEqual("agent_response", parsed["last_step_type"])
+        self.assertIsNone(parsed["last_step_index"])
+        self.assertIsNone(parsed["last_step_state"])
+        self.assertIsNone(parsed["last_tool_name"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX post-exit pipe retention regression")
+    def test_failed_pipe_cleanup_retains_terminal_result_and_structured_stderr(self):
+        terminal = {"event": "result", "result": {
+            "status": "INTERRUPTED", "finished_reason": "interrupted"
+        }}
+        agy_error = {"status": "CANCELED", "reason": "interrupted", "retryable": False}
+        payload = _init_line() + (json.dumps(terminal) + "\n").encode()
+        script = self.root / "interrupted_child.py"
+        script.write_text(
+            "import subprocess, sys\n"
+            "sys.stdin.buffer.read()\n"
+            f"sys.stdout.buffer.write({payload!r}); sys.stdout.flush()\n"
+            f"print({'AGY_ERROR: ' + json.dumps(agy_error)!r}, file=sys.stderr, flush=True)\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'])\n"
+        )
+        with mock.patch.object(to_agy, "POST_EXIT_DRAIN_SECONDS", 0.2):
+            result = to_agy.run_agy_review([sys.executable, str(script)], timeout_seconds=2)
+        self.assertEqual("other_error", result.status)
+        self.assertIn("post-exit pipe drain timed out", result.envelope["detail"])
+        diag = result.envelope["diagnostics"]
+        self.assertEqual("after_terminal_result", diag["phase"])
+        self.assertTrue(diag["interrupted"])
+        self.assertEqual("interrupted", diag["finished_reason"])
+        self.assertEqual(agy_error, diag["agy_error"])
 
     def test_timeout_and_interrupted_handoffs_record_phase_diagnostics_and_log_file(self) -> None:
         # 1) Timeout with init + 0 step_update -> phase="waiting_first_step" + agy_log_path recorded in handoff.
@@ -1457,7 +1514,8 @@ class AgyContinuationTests(unittest.TestCase):
         self.assertEqual(2, diag2["step_update_count"])
         self.assertEqual("agent_response", diag2["last_step_type"])
         self.assertEqual("ACTIVE", diag2["last_step_state"])
-        self.assertEqual("read_file", diag2["last_tool_name"])
+        self.assertEqual(2, diag2["last_step_index"])
+        self.assertIsNone(diag2["last_tool_name"])
 
         # 2) Interrupted + structured AGY_ERROR on stderr -> redacted diagnostics in envelope & handoff.
         secret = "AIzaSyAgyErrSecret555666777"

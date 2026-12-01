@@ -52,7 +52,9 @@ explicit continuation. Its read directories, auth mode, client-identity setting
 and original budget ceiling must match. The adapter repeats the same approved
 budget flag; continuation is not a new dollar allowance. Provider-side cumulative
 budget/cost behavior across terminated processes still needs live validation;
-do not claim an aggregate dollar guarantee from local fake-process tests.
+do not claim an aggregate dollar guarantee from local fake-process tests. A
+timeout after a `stream-json` `result` event records an `after_terminal_result`
+failure and offers no continuation.
 
 ## Codex reviewer
 
@@ -71,9 +73,11 @@ python -m scripts.to_codex \
 
 Codex assigns its own initial UUID. The adapter captures the verified
 `thread.started.thread_id` event from partial stdout when the owned subprocess
-really times out, including byte-valued partial output. A timeout before a native
-UUID is observed fails closed as `provenance_failure` and cannot claim a free
-continuation. A pending pre-launch record is not a native session locator.
+really times out, including byte-valued partial output. A timeout after a native
+`turn.completed` or `turn.failed` event records an `after_terminal_result` failure
+and offers no continuation. A timeout before a native UUID is observed fails
+closed as `provenance_failure` and cannot claim a free continuation. A pending
+pre-launch record is not a native session locator.
 
 After an observed resumable timeout, repeat **all original arguments**, append
 `--resume`, and set the approved extension. The native command is

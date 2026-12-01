@@ -23,11 +23,14 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 from uuid import UUID
 
 from .continuation import ReviewContinuation
+from .review_progress import LiveReviewProgress, ReviewObservation, safe_label
+from .review_subprocess import ReviewProcessError, decode_output, run_tracked_subprocess
 
 from .common import (
     DEFAULT_SETTINGS_PATH,
@@ -36,7 +39,10 @@ from .common import (
     MODEL_FLAG,
     PROXY_ENV_KEYS,
     ReviewResult,
+    _CLAUDE_EVENT_TYPES,
+    _is_valid_uuid,
     _known_sensitive_values,
+    _redact_sensitive_text,
     build_reviewer_prompt,
     fail_closed as _fail_closed,
     gate_failure_result as _gate_failure_result,
@@ -46,6 +52,9 @@ from .common import (
 )
 
 _REVIEWER_NAME = "ClaudeCode"
+HEARTBEAT_INTERVAL_SECONDS = 30.0
+PROGRESS_MIN_INTERVAL_SECONDS = 15.0
+_STREAM_OUTPUT_FORMAT = "stream-json"
 
 
 def fail_closed(*args, **kwargs):
@@ -107,7 +116,8 @@ def claude_supported_flags(
     text = (getattr(completed, "stdout", "") or "") + (getattr(completed, "stderr", "") or "")
     if not text.strip():
         return None
-    return {flag for flag in (MAX_BUDGET_FLAG, MODEL_FLAG, "--session-id", "--resume") if flag in text}
+    return {flag for flag in (MAX_BUDGET_FLAG, MODEL_FLAG, "--session-id", "--resume", _STREAM_OUTPUT_FORMAT)
+            if flag in text}
 
 
 def claude_supports_max_budget(
@@ -274,7 +284,8 @@ def build_command(
         claude_executable,
         "-p",
         "--output-format",
-        "json",
+        _STREAM_OUTPUT_FORMAT,
+        "--verbose",
         "--input-format",
         "text",
         "--permission-mode",
@@ -303,7 +314,7 @@ def build_command(
 # --- envelope classification -------------------------------------------------
 
 def classify_envelope(exit_code: int, envelope: dict) -> str:
-    """Classify a `claude -p --output-format json` result.
+    """Classify a `claude -p` result object (the final stream-json `result` event).
 
     Returns 'success' | 'auth_failure' | 'other_error'. Readiness is decided
     here on the real envelope, never on `claude auth status`.
@@ -329,6 +340,177 @@ def classify_envelope(exit_code: int, envelope: dict) -> str:
         return "success"
     return "other_error"
 
+# --- live progress -----------------------------------------------------------
+
+_BLOCK_STEP_TYPES = {
+    "tool_use": "tool",
+    "tool_result": "tool",
+    "thinking": "thinking",
+    "redacted_thinking": "thinking",
+    "text": "agent_response",
+}
+_MAX_REPORTED_MCP_SERVERS = 16
+_MCP_SERVER_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
+_MCP_SERVER_STATES = frozenset({"pending", "failed", "needs-auth", "disabled"})
+_CLAUDE_MESSAGE_TYPES = frozenset({"assistant", "user", "result"})
+_CLAUDE_SYSTEM_SUBTYPES = _CLAUDE_EVENT_TYPES - _CLAUDE_MESSAGE_TYPES - {"system"}
+
+
+def _mcp_servers_not_connected(servers: object) -> Optional[list]:
+    """Return `name:status` for each `init` MCP server not yet connected, or None without a list.
+
+    Names outside `[A-Za-z0-9_.-]` and unknown states are reported as `?`.
+    """
+    if not isinstance(servers, list):
+        return None
+    pending = []
+    for server in servers:
+        if not isinstance(server, dict) or server.get("status") == "connected":
+            continue
+        name = server.get("name")
+        status = server.get("status")
+        name = name if isinstance(name, str) and _MCP_SERVER_NAME.match(name) else "?"
+        status = status if status in _MCP_SERVER_STATES else "?"
+        pending.append(f"{name}:{status}")
+    return pending[:_MAX_REPORTED_MCP_SERVERS]
+
+
+class _ClaudeObservation(ReviewObservation):
+    """Fold stream-json lifecycle events; message text, tool input and tool output are never kept."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mcp_servers_not_connected: Optional[list] = None
+
+    def observe(self, obj: dict) -> Optional[str]:
+        """Return the progress event this native event maps to, or None."""
+        kind = obj.get("type")
+        if kind == "system":
+            subtype = obj.get("subtype")
+            label = subtype if subtype in _CLAUDE_SYSTEM_SUBTYPES else "system"
+        elif kind in _CLAUDE_MESSAGE_TYPES:
+            label = kind
+        else:
+            return None
+        self.events += 1
+        self.last_event_type = label
+        if label == "init":
+            self.init_received = True
+            self.mcp_servers_not_connected = _mcp_servers_not_connected(obj.get("mcp_servers"))
+            return "init"
+        if label == "result":
+            self.result_received = True
+            return "result"
+        if kind not in ("assistant", "user"):
+            return None
+        message = obj.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        previous_steps = self.step_count
+        for block in content if isinstance(content, list) else ():
+            block_type = block.get("type") if isinstance(block, dict) else None
+            step_type = _BLOCK_STEP_TYPES.get(block_type) if isinstance(block_type, str) else None
+            if step_type is None:
+                continue
+            self.step_count += 1
+            self.last_step_type = step_type
+            if block_type == "tool_use":
+                self.last_step_state = "ACTIVE"
+                self.last_tool_name = safe_label(block.get("name")) or self.last_tool_name
+            elif block_type == "tool_result":
+                self.last_step_state = "ERROR" if block.get("is_error") is True else "DONE"
+            else:
+                self.last_step_state = "DONE"
+        return "step_update" if self.step_count != previous_steps else None
+
+    def diagnostics(self, *args, **kwargs) -> dict:
+        result = super().diagnostics(*args, **kwargs)
+        if self.mcp_servers_not_connected is not None:
+            result["mcp_servers_not_connected"] = list(self.mcp_servers_not_connected)
+        return result
+
+
+class _ClaudeProgressTracker(LiveReviewProgress):
+    def __init__(self, *, known_session_id: Optional[str] = None, **kwargs) -> None:
+        super().__init__(**kwargs, heartbeat_interval=HEARTBEAT_INTERVAL_SECONDS)
+        self.observation = _ClaudeObservation()
+        self._known_session_id = known_session_id if _is_valid_uuid(known_session_id) else None
+
+    def _observe_event(self, obj: dict, now: float, direct_batch: list) -> None:
+        observation = self.observation
+        previous_events = observation.events
+        progress_event = observation.observe(obj)
+        if observation.events == previous_events:
+            return
+        self._record_event(observation.last_event_type, now)
+        if progress_event == "init":
+            if self._known_session_id is not None and obj.get("session_id") == self._known_session_id:
+                self._session_id = self._known_session_id
+            self._emit_locked("init", now, direct_batch)
+        elif progress_event == "step_update":
+            self._step_update_count = observation.step_count
+            self._last_step_type = observation.last_step_type
+            self._last_step_state = observation.last_step_state
+            self._last_tool_name = observation.last_tool_name
+            signature = (observation.last_event_type, self._last_step_type,
+                         self._last_step_state, self._last_tool_name)
+            self._emit_step_throttled(signature, now, direct_batch, PROGRESS_MIN_INTERVAL_SECONDS)
+        elif progress_event == "result":
+            self._emit_locked("result", now, direct_batch)
+
+
+def _load_claude_stdout(stdout: str, observation: _ClaudeObservation) -> Optional[dict]:
+    """Return the last `result` event, or a legacy single JSON envelope; None when neither exists.
+
+    Every stream-json event is folded into ``observation``.
+    """
+    envelope = None
+    for raw in stdout.split("\n"):
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except (ValueError, TypeError, RecursionError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        observation.observe(obj)
+        if obj.get("type") == "result":
+            envelope = obj
+    if envelope is not None:
+        return envelope
+    try:
+        legacy = json.loads(stdout)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return legacy if isinstance(legacy, dict) and "type" not in legacy else None
+
+
+def _run_claude_subprocess(
+    argv: list,
+    *,
+    env: Optional[dict],
+    input: Optional[str],
+    capture_output: bool,
+    text: bool,
+    timeout: float,
+    cwd: Optional[str] = None,
+    tracker: Optional[_ClaudeProgressTracker] = None,
+):
+    """Own the claude process tree under the shared bounded runner; the prompt goes to stdin."""
+    return run_tracked_subprocess(
+        argv,
+        reviewer=_REVIEWER_NAME,
+        env=env,
+        input_bytes=(input or "").encode("utf-8"),
+        timeout=timeout,
+        text=text,
+        tracker=tracker,
+        cwd=cwd,
+        platform=os.name,
+    )
+
+
 # --- run ---------------------------------------------------------------------
 
 def run_review(
@@ -338,36 +520,78 @@ def run_review(
     timeout_seconds: float = 600,
     request_prompt: Optional[str] = None,
     cwd: Optional[str] = None,
+    progress_context: Optional[dict] = None,
+    sensitive_values: Optional[list] = None,
+    known_session_id: Optional[str] = None,
 ) -> ReviewResult:
-    """Invoke `claude -p` with prompt on stdin and classify the envelope."""
+    """Invoke `claude -p` with prompt on stdin and classify its final `result` event.
+
+    Production streams stdout so progress reaches stderr before exit; an injected
+    runner may return the legacy single JSON envelope instead.
+    """
+    started = time.monotonic()
+    tracker = None
+    if progress_context:
+        context = dict(progress_context)
+        context.setdefault("sensitive_values", sensitive_values)
+        tracker = _ClaudeProgressTracker(**context, known_session_id=known_session_id, start_monotonic=started)
+    observation = _ClaudeObservation()
+
+    def diagnostics(exit_code: Optional[int] = None) -> dict:
+        since = tracker.seconds_since_matching_event(observation) if tracker is not None else None
+        return observation.diagnostics(time.monotonic() - started, since, exit_code)
+
     try:
-        completed = runner(
-            argv,
-            env=env,
-            input=request_prompt,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            **({"cwd": cwd} if cwd is not None else {}),
+        try:
+            invoke_runner = _run_claude_subprocess if runner is subprocess.run else runner
+            runner_kwargs = {"tracker": tracker} if invoke_runner is _run_claude_subprocess and tracker else {}
+            completed = invoke_runner(
+                argv,
+                env=env,
+                input=request_prompt,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                **({"cwd": cwd} if cwd is not None else {}),
+                **runner_kwargs,
+            )
+        finally:
+            if tracker is not None:
+                tracker.close()
+    except subprocess.TimeoutExpired as exc:
+        _load_claude_stdout(decode_output(exc.output), observation)
+        status = "other_error" if observation.result_received else "timeout"
+        detail = (
+            "ClaudeCode emitted a result event but the subprocess timed out"
+            if observation.result_received
+            else "review subprocess timed out; no completed review"
         )
-    except subprocess.TimeoutExpired:
-        return ReviewResult("timeout", None, {"error_type": "TimeoutExpired", "total_cost_usd": None,
-                                             "detail": "review subprocess timed out; no completed review"}, 1)
-    except (OSError, subprocess.SubprocessError) as exc:
+        return ReviewResult(status, None, {"error_type": "TimeoutExpired", "total_cost_usd": None,
+                                           "detail": detail, "diagnostics": diagnostics()}, 1)
+    except (OSError, subprocess.SubprocessError, RuntimeError, UnicodeError) as exc:
+        if isinstance(exc, ReviewProcessError):
+            _load_claude_stdout(decode_output(exc.stdout), observation)
         return ReviewResult(
             status="other_error",
             text=None,
-            envelope={"error_type": type(exc).__name__},
+            envelope={
+                "error_type": type(exc).__name__,
+                "detail": _redact_sensitive_text(str(exc), sensitive_values)[:200],
+                "total_cost_usd": None,
+                "diagnostics": diagnostics(),
+            },
             exit_code=1,
         )
     exit_code = getattr(completed, "returncode", 1)
-    stdout = getattr(completed, "stdout", "") or ""
-    try:
-        envelope = json.loads(stdout)
-        if not isinstance(envelope, dict):
-            raise ValueError("envelope is not an object")
-    except (ValueError, TypeError):
-        return ReviewResult(status="other_error", text=None, envelope={}, exit_code=exit_code or 1)
+    process_exit_code = exit_code if isinstance(exit_code, int) else None
+    envelope = _load_claude_stdout(decode_output(getattr(completed, "stdout", "")), observation)
+    if envelope is None:
+        stderr = decode_output(getattr(completed, "stderr", "")).strip()
+        detail = _redact_sensitive_text(stderr, sensitive_values)[:200] or "no result event in reviewer output"
+        return ReviewResult(status="other_error", text=None,
+                            envelope={"detail": detail, "total_cost_usd": None,
+                                      "diagnostics": diagnostics(process_exit_code)},
+                            exit_code=exit_code or 1)
 
     status = classify_envelope(exit_code, envelope)
     if status == "success" and not has_review_verdict(envelope.get("result")):
@@ -377,7 +601,7 @@ def run_review(
     return ReviewResult(
         status=status,
         text=text,
-        envelope=envelope,
+        envelope={**envelope, "diagnostics": diagnostics(process_exit_code)},
         exit_code=effective_exit_code,
     )
 
@@ -522,9 +746,10 @@ def review_gate(
 
     if session_help_runner is not None:
         flags = claude_supported_flags(executable=claude_executable, help_runner=session_help_runner)
-        if flags is not None and not {"--session-id", "--resume"} <= flags:
+        if flags is not None and not {"--session-id", "--resume", _STREAM_OUTPUT_FORMAT} <= flags:
             return gate_failure_result(handoff_dir, gate_id, "setup_failure",
-                                       "local claude must support --session-id and --resume; upgrade the CLI",
+                                       "local claude must support --session-id, --resume and "
+                                       "--output-format stream-json; upgrade the CLI",
                                        request_prompt, sensitive_values)
 
     working_dir = os.path.realpath(cd or os.getcwd())
@@ -591,6 +816,14 @@ def review_gate(
             timeout_seconds=timeout_seconds,
             request_prompt=payload.get("prompt"),
             cwd=working_dir,
+            progress_context={
+                "gate_id": gate_id,
+                "artifact_key": artifact_key,
+                "attempt": continuation.data["attempt"],
+                "continuation_index": continuation.data["continuation"] if resume else None,
+            },
+            sensitive_values=sensitive_values,
+            known_session_id=continuation.session_id,
         )
 
     def failure_detail(result: ReviewResult) -> str:

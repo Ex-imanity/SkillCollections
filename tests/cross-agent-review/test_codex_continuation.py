@@ -70,6 +70,35 @@ class CodexContinuationTests(unittest.TestCase):
         state = json.loads(Path(result.envelope["continuation_state_path"]).read_text())
         self.assertEqual((state["state"], state["session_id"]), ("timed_out", SESSION))
         self.assertEqual(self.counts(), {"attempts": 1, "successes": 0})
+        self.assertEqual("waiting_first_step", result.envelope.get("diagnostics", {}).get("phase"))
+        handoff = Path(result.envelope["handoff_path"]).read_text()
+        self.assertIn("## Execution diagnostics", handoff)
+        self.assertIn("waiting_first_step", handoff)
+
+    def test_timeout_after_terminal_event_records_cleanup_failure_without_resume(self):
+        for terminal in ("turn.completed", "turn.failed"):
+            with self.subTest(terminal=terminal):
+                def runner(argv, **kwargs):
+                    terminal_event = json.dumps({"type": terminal}) + "\n"
+                    raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output=self.partial + terminal_event)
+                result = self.call(gate_id=terminal, artifact_key=terminal, runner=runner)
+                self.assertEqual("other_error", result.status)
+                self.assertFalse(result.envelope.get("resumable", False))
+                self.assertEqual("after_terminal_result", result.envelope["diagnostics"]["phase"])
+                self.assertEqual({"attempts": 1, "successes": 0}, json.loads(self.marker.read_text())[terminal])
+
+    def test_failure_keeps_terminal_marker_without_exposing_model_text(self):
+        def failed(argv, **kwargs):
+            events = self.partial + json.dumps({
+                "type": "turn.failed", "error": {"message": "private model text"}
+            }) + "\n"
+            return subprocess.CompletedProcess(argv, 1, events, "real CLI error")
+        result = self.call(runner=failed)
+        self.assertEqual("other_error", result.status)
+        diag = result.envelope.get("diagnostics", {})
+        self.assertEqual("after_terminal_result", diag.get("phase"))
+        self.assertEqual("turn.failed", diag.get("last_event_type"))
+        self.assertNotIn("private model text", Path(result.envelope["handoff_path"]).read_text())
 
     def test_timeout_without_verified_uuid_cannot_fabricate_a_resumable_session(self):
         self.partial = '{"type":"item.started","thread_id":"' + SESSION + '"}\n'
@@ -255,38 +284,224 @@ time.sleep(10)
         time.sleep(0.8)
         self.assertFalse(marker.exists(), "the native child survived the CLI wrapper's timeout")
 
-    def test_windows_cleanup_timeout_cannot_reopen_a_resumable_gate(self):
-        self.call()
+    def test_windows_taskkill_failure_cannot_reopen_a_resumable_gate(self):
         class WindowsOS:
             name = "nt"
+
             def __getattr__(self, name):
                 return getattr(os, name)
-        process = mock.MagicMock()
-        process.__enter__.return_value = process
-        process.pid = 999999
-        process.communicate.side_effect = subprocess.TimeoutExpired(["codex"], 1)
-        with mock.patch.object(to_codex, "os", WindowsOS()), \
-                mock.patch.object(subprocess, "Popen", return_value=process), \
-                mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["taskkill"], 5)):
-            result = self.call(resume=True, runner=to_codex._run_codex_subprocess)
-        self.assertEqual(result.status, "other_error")
-        self.assertFalse(result.envelope["resumable"])
-        self.assertEqual(self.call(resume=True).status, "continuation_rejected")
-        self.assertEqual(self.counts(), {"attempts": 1, "successes": 0})
 
-    def test_failed_windows_taskkill_is_not_a_verified_timeout_cleanup(self):
+        for taskkill_times_out in (True, False):
+            with self.subTest(taskkill_times_out=taskkill_times_out):
+                artifact_key = f"artifact-{taskkill_times_out}"
+                gate_id = f"gate-{taskkill_times_out}"
+                self.call(gate_id=gate_id, artifact_key=artifact_key)
+                process = mock.MagicMock()
+                process.pid = 999999
+                process.stdin = io.BytesIO()
+                process.stdout = io.BytesIO(self.partial.encode())
+                process.stderr = io.BytesIO()
+                process.wait.side_effect = [subprocess.TimeoutExpired(["codex"], 1), 1]
+                taskkill = mock.MagicMock(returncode=1)
+                if taskkill_times_out:
+                    taskkill.wait.side_effect = [subprocess.TimeoutExpired(["taskkill"], 5), 1]
+                with mock.patch.object(to_codex, "os", WindowsOS()), \
+                        mock.patch.object(subprocess, "Popen", side_effect=[process, taskkill]):
+                    result = self.call(gate_id=gate_id, artifact_key=artifact_key, resume=True,
+                                       runner=to_codex._run_codex_subprocess)
+                self.assertEqual("other_error", result.status)
+                self.assertFalse(result.envelope["resumable"])
+                self.assertEqual("waiting_first_step", result.envelope["diagnostics"]["phase"])
+                self.assertEqual("continuation_rejected",
+                                 self.call(gate_id=gate_id, artifact_key=artifact_key, resume=True).status)
+                counts = json.loads(self.marker.read_text())[artifact_key]
+                self.assertEqual({"attempts": 1, "successes": 0}, counts)
+
+    def test_windows_post_exit_drain_respects_the_review_deadline(self):
         class WindowsOS:
             name = "nt"
-        process = mock.MagicMock()
-        process.__enter__.return_value = process
-        process.pid = 999999
-        process.communicate.side_effect = [subprocess.TimeoutExpired(["codex"], 1), ("", "")]
+
+        class LateOutput(io.BytesIO):
+            def read(self, size=-1):
+                time.sleep(0.25)
+                return super().read(size)
+
+        last_message = self.root / "last.txt"
+        last_message.write_text("APPROVE\n")
+        terminal = json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}})
+        process = mock.MagicMock(pid=999999, returncode=0)
+        process.stdin = io.BytesIO()
+        process.stdout = LateOutput((self.partial + terminal + "\n").encode())
+        process.stderr = io.BytesIO()
+        taskkill = mock.MagicMock(returncode=0)
         with mock.patch.object(to_codex, "os", WindowsOS()), \
-                mock.patch.object(subprocess, "Popen", return_value=process), \
-                mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["taskkill"], 1)):
-            result = to_codex.run_codex_review(["codex"], str(self.root / "last.txt"),
-                                              runner=to_codex._run_codex_subprocess, timeout_seconds=1)
-        self.assertEqual(result.status, "other_error")
+                mock.patch.object(subprocess, "Popen", side_effect=[process, taskkill]):
+            result = to_codex.run_codex_review(["codex"], str(last_message), timeout_seconds=0.05)
+        self.assertEqual("other_error", result.status)
+        self.assertIn("post-exit pipe drain timed out", result.envelope["detail"])
+
+    @unittest.skipUnless(os.name == "posix", "real pipe with the queued stderr fallback forced")
+    def test_full_stderr_pipe_does_not_block_exit_with_queued_progress(self):
+        script = """
+import os, sys, threading
+from scripts import common, review_progress, to_codex
+
+fd = sys.stderr.fileno()
+os.set_blocking(fd, False)
+try:
+    while True:
+        os.write(fd, b'x' * 512)
+except BlockingIOError:
+    pass
+os.set_blocking(fd, True)
+
+attempted = threading.Event()
+def force_fallback(*args, **kwargs):
+    attempted.set()
+    return False
+review_progress._stream_uses_direct_emit = lambda stream: False
+common._try_nonblocking_posix_fd_write = force_fallback
+tracker = to_codex._CodexProgressTracker(gate_id='gate', artifact_key='artifact', attempt=1)
+tracker.feed_chunk(b'{"type":"turn.started"}\\n')
+assert attempted.wait(1)
+tracker.close(timeout=0.1)
+print('finished', flush=True)
+"""
+        skill_dir = Path(__file__).resolve().parents[2] / "skills" / "cross-agent-review"
+        with subprocess.Popen(
+            [sys.executable, "-B", "-c", script], cwd=skill_dir,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as process:
+            try:
+                self.assertEqual(0, process.wait(timeout=3))
+                self.assertEqual(b"finished\n", process.stdout.read())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+    def test_fixed_codex_diagnostics_survive_redaction_in_progress_and_handoff(self):
+        events = self.partial + "".join(
+            json.dumps(event) + "\n" for event in (
+                {"type": "item.completed", "item": {"id": "item_1", "type": "error",
+                                                    "message": "private reviewer output"}},
+                {"type": "turn.failed", "error": {"message": "private reviewer output"}},
+            )
+        )
+        script = self.root / "codex_diagnostics.py"
+        script.write_text(
+            "import sys\nsys.stdin.read()\n"
+            f"sys.stdout.write({events!r})\n"
+            "print('turn error', file=sys.stderr)\nsys.exit(1)\n",
+            encoding="utf-8",
+        )
+        stderr = io.StringIO()
+        with mock.patch.object(to_codex, "codex_available", return_value=True), \
+                mock.patch.object(to_codex, "build_codex_command", return_value=[sys.executable, str(script)]), \
+                mock.patch.dict(os.environ, {"HTTP_PROXY": "http://user:turn@example.invalid",
+                                            "HTTPS_PROXY": "http://user:error@example.invalid"}), \
+                contextlib.redirect_stderr(stderr):
+            result = to_codex.codex_review_gate(
+                request_prompt="Review.", cd=str(self.root), output_path=str(self.root / "review.md"),
+                handoff_dir=str(self.root / "handoffs"), marker_path=str(self.marker),
+                gate_id="gate-labels", artifact_key="artifact-labels", cost_log_path=str(self.root / "cost.jsonl"),
+                settings_path=str(self.root / "absent-settings"), timeout_seconds=4,
+            )
+        self.assertEqual("other_error", result.status)
+        handoff = Path(result.envelope["handoff_path"]).read_text(encoding="utf-8")
+        diagnostic_block = handoff.split("## Execution diagnostics\n\n```json\n", 1)[1]
+        diagnostics = json.loads(diagnostic_block.split("\n```", 1)[0])
+        records = [json.loads(line) for line in stderr.getvalue().splitlines()]
+        step = next(record for record in records if record.get("event") == "step_update")
+        with self.subTest("native event type"):
+            self.assertEqual("turn.failed", diagnostics["last_event_type"])
+        with self.subTest("native step type in handoff"):
+            self.assertEqual("error", diagnostics["last_step_type"])
+        with self.subTest("native step type in progress"):
+            self.assertEqual("error", step["last_step_type"])
+        self.assertNotIn("private reviewer output", handoff + stderr.getvalue())
+        self.assertNotIn("turn error", handoff)
+        self.assertIn("[REDACTED] [REDACTED]", handoff)
+
+    def test_private_runner_respects_text_argument_on_completion(self):
+        script = "import sys; sys.stdout.buffer.write(b'line\\r\\n'); sys.stderr.buffer.write(b'err\\n')"
+        for text in (True, False):
+            with self.subTest(text=text):
+                result = to_codex._run_codex_subprocess(
+                    [sys.executable, "-c", script],
+                    env=None, input=None, capture_output=True, text=text, timeout=4,
+                )
+                self.assertEqual(("line\n", "err\n") if text else (b"line\r\n", b"err\n"),
+                                 (result.stdout, result.stderr))
+
+    def test_direct_runner_progress_redacts_explicit_sensitive_values(self):
+        secret = "custom-secret-value-for-progress"
+        stderr = io.StringIO()
+        statement = f"print({self.partial!r}, end='', flush=True)"
+        with contextlib.redirect_stderr(stderr):
+            to_codex.run_codex_review(
+                [sys.executable, "-c", statement], str(self.root / "last.txt"),
+                progress_context={"gate_id": secret, "artifact_key": "artifact", "attempt": 1},
+                sensitive_values=[secret],
+            )
+        self.assertEqual("[REDACTED]", json.loads(stderr.getvalue())["gate_id"])
+
+    def test_live_progress_and_heartbeat_reach_stderr_before_cli_exits(self):
+        # The child waits for an acknowledgement written by the stderr consumer.
+        # Replaying events after subprocess completion cannot satisfy this test.
+        ack = self.root / "progress-ack"
+        script = self.root / "codex_progress.py"
+        private_text = "private command and tool body"
+        events = [
+            {"type": "thread.started", "thread_id": SESSION},
+            {"type": "turn.started"},
+            {"type": "item.started", "item": {
+                "id": "item_0", "type": "command_execution", "command": private_text
+            }},
+        ]
+        script.write_text(
+            "import json, pathlib, sys, time\n"
+            "sys.stdin.buffer.read()\n"
+            f"for event in {events!r}: print(json.dumps(event), flush=True)\n"
+            f"ack = pathlib.Path({str(ack)!r})\n"
+            "deadline = time.monotonic() + 2\n"
+            "while not ack.exists() and time.monotonic() < deadline: time.sleep(0.01)\n"
+            "if not ack.exists(): sys.exit(1)\n"
+            "print(json.dumps({'type':'turn.completed','usage':{'input_tokens':2,'output_tokens':3}}), flush=True)\n"
+            "pathlib.Path(sys.argv[1]).write_text('APPROVE\\nEvidence checked.')\n",
+            encoding="utf-8",
+        )
+
+        class ProgressSink(io.StringIO):
+            def write(self, text):
+                if text.strip() and json.loads(text).get("event") == "heartbeat":
+                    ack.touch()
+                return super().write(text)
+
+        stderr = ProgressSink()
+        def command(cd, last_message_path, **kwargs):
+            return [sys.executable, str(script), last_message_path]
+
+        with mock.patch.object(to_codex, "HEARTBEAT_INTERVAL_SECONDS", 0.08), \
+                mock.patch.object(to_codex, "build_codex_command", side_effect=command), \
+                mock.patch.object(to_codex, "codex_available", return_value=True), \
+                mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home)}), \
+                contextlib.redirect_stderr(stderr):
+            result = to_codex.codex_review_gate(
+                request_prompt="Review.", cd=str(self.root), output_path=str(self.root / "review.md"),
+                handoff_dir=str(self.root / "handoffs"), marker_path=str(self.marker),
+                gate_id="gate-live", artifact_key="artifact-live", cost_log_path=str(self.root / "cost.jsonl"),
+                timeout_seconds=4, artifact_paths=[str(self.artifact)],
+            )
+        self.assertEqual("success", result.status)
+        records = [json.loads(line) for line in stderr.getvalue().splitlines()]
+        self.assertEqual("review_started", records[0]["status"])
+        progress = [record for record in records if record["status"] == "review_progress"]
+        self.assertEqual("init", progress[0]["event"])
+        self.assertIn("step_update", [event["event"] for event in progress])
+        heartbeat = next(event for event in progress if event["event"] == "heartbeat")
+        self.assertGreater(heartbeat["step_count"], 0)
+        self.assertEqual("result", progress[-1]["event"])
+        self.assertNotIn(private_text, stderr.getvalue())
 
     @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
     def test_source_cli_real_subprocess_timeout_resume_and_completed_refusal(self):

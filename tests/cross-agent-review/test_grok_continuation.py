@@ -287,5 +287,138 @@ else:
         self.assertEqual(self.counts(), {"attempts": 1, "successes": 1})
 
 
+class GrokProgressTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.marker = self.root / "rounds.json"
+
+    def test_streaming_json_reduces_to_the_success_envelope_without_tool_bodies(self):
+        private = "private tool argument and review draft"
+        stdout = "\n".join(json.dumps(event) for event in (
+            {"type": "available_commands", "tools": [private]},
+            {"type": "thought", "data": private},
+            {"type": "tool_call", "toolName": "read_file", "status": "in_progress",
+             "rawInput": {"path": private}},
+            {"type": "text", "data": "APPROVE\nEvidence checked."},
+            {"type": "end", "stopReason": "end_turn", "sessionId": "sess-stream",
+             "usage": {"input_tokens": 4, "output_tokens": 5}, "total_cost_usd": 0.02},
+        )) + "\n"
+
+        def runner(argv, **_kwargs):
+            return subprocess.CompletedProcess(argv, 0, stdout, "")
+
+        result = to_grok.run_grok_review(["grok"], runner=runner, timeout_seconds=1)
+        self.assertEqual("success", result.status)
+        self.assertEqual("sess-stream", result.envelope["session_id"])
+        self.assertEqual("after_terminal_result", result.envelope["diagnostics"]["phase"])
+        self.assertEqual("read_file", result.envelope["diagnostics"]["last_tool_name"])
+        self.assertNotIn(private, json.dumps(result.envelope["diagnostics"]))
+
+    def test_terminal_event_timeout_is_not_resumable(self):
+        def runner(argv, **kwargs):
+            raise subprocess.TimeoutExpired(
+                argv, kwargs["timeout"],
+                output=json.dumps({"type": "end", "stopReason": "end_turn", "sessionId": "sess"}) + "\n",
+            )
+
+        with mock.patch.object(to_grok, "grok_available", return_value=True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            result = to_grok.grok_review_gate(
+                request_prompt="Review.", cd=str(self.root), output_path=str(self.root / "review.md"),
+                handoff_dir=str(self.root / "handoffs"), marker_path=str(self.marker),
+                gate_id="gate-terminal", artifact_key="artifact-terminal",
+                cost_log_path=str(self.root / "cost.jsonl"),
+                settings_path=str(self.root / "absent-settings"), runner=runner, timeout_seconds=1,
+            )
+        self.assertEqual("other_error", result.status)
+        self.assertFalse(result.envelope.get("resumable"))
+        handoff = Path(result.envelope["handoff_path"]).read_text(encoding="utf-8")
+        self.assertIn("## Execution diagnostics", handoff)
+        self.assertIn("after_terminal_result", handoff)
+
+    def test_missing_streaming_json_fails_before_an_attempt(self):
+        def runner(*_args, **_kwargs):
+            raise AssertionError("reviewer must not start")
+
+        def help_without_stream(argv, **_kwargs):
+            return subprocess.CompletedProcess(
+                argv, 0, "--prompt-file --session-id --resume --output-format json", "",
+            )
+
+        with mock.patch.object(to_grok, "grok_available", return_value=True):
+            result = to_grok.grok_review_gate(
+                request_prompt="Review.", cd=str(self.root), output_path=str(self.root / "review.md"),
+                handoff_dir=str(self.root / "handoffs"), marker_path=str(self.marker),
+                gate_id="gate-help", artifact_key="artifact-help",
+                cost_log_path=str(self.root / "cost.jsonl"),
+                settings_path=str(self.root / "absent-settings"), runner=runner, timeout_seconds=1,
+                session_help_runner=help_without_stream,
+            )
+        self.assertEqual("setup_failure", result.status)
+        self.assertFalse(self.marker.exists())
+
+    def test_live_progress_and_heartbeat_reach_stderr_before_cli_exits(self):
+        ack = self.root / "progress-ack"
+        script = self.root / "grok_progress.py"
+        private = "private command and tool body"
+        events = [
+            {"type": "available_commands", "tools": [private]},
+            {"type": "tool_call", "toolName": "read_file", "status": "in_progress",
+             "rawInput": {"path": private}},
+        ]
+        script.write_text(
+            "import json, pathlib, sys, time\n"
+            f"for event in {events!r}: print(json.dumps(event), flush=True)\n"
+            f"ack = pathlib.Path({str(ack)!r})\n"
+            "deadline = time.monotonic() + 2\n"
+            "while not ack.exists() and time.monotonic() < deadline: time.sleep(0.01)\n"
+            "if not ack.exists(): sys.exit(1)\n"
+            "print(json.dumps({'type':'text','data':'APPROVE\\nEvidence checked.'}), flush=True)\n"
+            "print(json.dumps({'type':'end','stopReason':'end_turn','sessionId':'sess-live',"
+            "'usage':{'input_tokens':2,'output_tokens':3}}), flush=True)\n",
+            encoding="utf-8",
+        )
+
+        class ProgressSink(io.StringIO):
+            def write(self, text):
+                if text.strip():
+                    try:
+                        event = json.loads(text).get("event")
+                    except ValueError:
+                        event = None
+                    if event == "heartbeat":
+                        ack.touch()
+                return super().write(text)
+
+        stderr = ProgressSink()
+
+        def command(prompt_file, cwd, **kwargs):
+            return [sys.executable, str(script)]
+
+        with mock.patch.object(to_grok, "HEARTBEAT_INTERVAL_SECONDS", 0.08), \
+                mock.patch.object(to_grok, "build_grok_command", side_effect=command), \
+                mock.patch.object(to_grok, "grok_available", return_value=True), \
+                contextlib.redirect_stderr(stderr):
+            result = to_grok.grok_review_gate(
+                request_prompt="Review.", cd=str(self.root), output_path=str(self.root / "review.md"),
+                handoff_dir=str(self.root / "handoffs"), marker_path=str(self.marker),
+                gate_id="gate-live", artifact_key="artifact-live",
+                cost_log_path=str(self.root / "cost.jsonl"),
+                settings_path=str(self.root / "absent-settings"), timeout_seconds=4,
+            )
+        self.assertEqual("success", result.status)
+        records = [json.loads(line) for line in stderr.getvalue().splitlines()]
+        self.assertEqual("review_started", records[0]["status"])
+        progress = [record for record in records if record["status"] == "review_progress"]
+        self.assertEqual("init", progress[0]["event"])
+        self.assertIn("step_update", [event["event"] for event in progress])
+        heartbeat = next(event for event in progress if event["event"] == "heartbeat")
+        self.assertGreater(heartbeat["step_count"], 0)
+        self.assertEqual("result", progress[-1]["event"])
+        self.assertNotIn(private, stderr.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
