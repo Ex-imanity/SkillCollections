@@ -96,14 +96,14 @@ def build_plan(mode: str, snapshot: dict, desired: list, parent_id: str | None =
     return {**payload, "planId": digest(payload)}
 
 
-def _batch(case_id: int, parent_id: str | None, nodes: list, plan_id: str) -> dict:
+def _batch_arguments(case_id: int, parent_id: str | None, nodes: list) -> dict:
     arguments = {"caseId": case_id, "nodeTreeList": nodes}
     if parent_id is not None:
         arguments["parentNodeId"] = parent_id
-    return {"status": "pending", "operation": "batchAddNode", "planId": plan_id, "arguments": arguments}
+    return arguments
 
 
-def next_action(plan: dict, snapshot: dict, approval: str) -> dict:
+def next_action(plan: dict, snapshot: dict, approval: str, *, after_action: dict | None = None) -> dict:
     payload = {key: value for key, value in plan.items() if key != "planId"}
     if payload.get("version") != 1 or approval != plan.get("planId") or approval != digest(payload):
         raise ValueError("approval must match the unchanged writeback plan")
@@ -111,12 +111,32 @@ def next_action(plan: dict, snapshot: dict, approval: str) -> dict:
     if case_id != plan["caseId"]:
         raise ValueError("snapshot caseId differs from the approved target")
 
+    required_step = 0
+    if after_action is not None:
+        steps = sum(len(group["add"]) + len(group["remove"]) for group in plan["groups"])
+        if not isinstance(after_action, dict):
+            raise ValueError("after-action must contain a dispatched action from this plan")
+        last_step = after_action.get("step")
+        required_step = after_action.get("afterStep")
+        if (after_action.get("planId") != approval or after_action.get("status") != "pending"
+                or type(last_step) is not int or type(required_step) is not int
+                or not 0 <= last_step < required_step <= steps):
+            raise ValueError("after-action must contain a dispatched action from this plan")
+
     observed = root["children"]
     _index(observed)
     expected = deepcopy(plan["before"])
     indexed = _index(expected)
     originals = set(indexed)
     closest = (-1, "")
+    step = 0
+
+    def pending(operation: str, arguments: dict, changes: int = 1) -> dict:
+        if step < required_step:
+            return {"status": "awaiting_readback", "caseId": case_id, "planId": approval,
+                    "observedStep": step, "requiredStep": required_step}
+        return {"status": "pending", "planId": approval, "step": step,
+                "afterStep": step + changes, "operation": operation, "arguments": arguments}
 
     def matches() -> bool:
         nonlocal closest
@@ -131,15 +151,18 @@ def next_action(plan: dict, snapshot: dict, approval: str) -> dict:
         additions = group["add"]
         for index, node in enumerate(additions):
             if matches():
-                return _batch(case_id, parent_id, additions[index:], approval)
+                remaining = additions[index:]
+                return pending("batchAddNode", _batch_arguments(case_id, parent_id, remaining),
+                               len(remaining))
             children.append(node)
+            step += 1
 
         for removed in group["remove"]:
             node_id = removed["nodeId"]
             if matches():
-                return {"status": "pending", "operation": "deleteNode", "planId": approval,
-                        "arguments": {"caseId": case_id, "nodeId": node_id}}
+                return pending("deleteNode", {"caseId": case_id, "nodeId": node_id})
             children.remove(indexed[node_id])
+            step += 1
 
     if matches():
         return {"status": "verified", "caseId": case_id, "planId": approval,

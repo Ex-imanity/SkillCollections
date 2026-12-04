@@ -44,5 +44,9 @@ class StandaloneTest(unittest.TestCase):
             save("plan.json", plan)
             action = run("next", "plan.json", "empty.json", "--approved", plan["planId"])
             self.assertEqual("batchAddNode", action["operation"])
+            save("sent.json", action)
+            self.assertEqual("awaiting_readback", run("next", "plan.json", "empty.json", "--approved",
+                                                    plan["planId"], "--after-action", "sent.json")["status"])
             save("after.json", snapshot(*assign_ids(desired, "new")))
-            self.assertEqual("verified", run("next", "plan.json", "after.json", "--approved", plan["planId"])["status"])
+            self.assertEqual("verified", run("next", "plan.json", "after.json", "--approved",
+                                            plan["planId"], "--after-action", "sent.json")["status"])

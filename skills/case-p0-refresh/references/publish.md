@@ -1,12 +1,14 @@
 # 写回与回读
 
-发布时使用已评审的用例树、准确的目标 caseId 和目标详情快照。`node-tree.json` 的顶层是搬山节点数组。新建用例集通过已配置的搬山工具完成，随后回读空集获得 caseId。
+发布时使用已评审的用例树、准确的目标 caseId 和目标详情快照。`node-tree.json` 的顶层是搬山节点数组。
 
 | 模式 | 输入树的边界 | 行为 |
 | --- | --- | --- |
 | `new` | 整个目标用例集 | 写入空集 |
 | `append` | 只包含追加到指定父节点的直接子节点 | 使用 `parentNodeId` 追加 |
 | `update` | 目标父节点下期望的完整子树 | 保留匹配分支的 ID，按差异调整 |
+
+用户已提供空集时直接回读该 caseId。有建集授权时，用 `createByMcp` 传经核对的 `creator`、`productLineName`、`title` 和 `channel`。需要先新建空集时显式传 `externalCase` 字符串 `"[]"`。省略该字段会生成默认模板。记录建集返回的 `caseId`、`caseUrl` 与相关任务，再用 `testCaseDetail` 核对根节点的子树确实为空。
 
 `append` 和 `update` 使用 `--parent-id` 指明已核对的场景，或用 `--root` 指明整集。节点 ID 从目标详情读取，即使多个节点同名也按 ID 定位。若只改某个分支，优先传该分支父节点和它的完整期望子树。
 
@@ -22,14 +24,17 @@ python3 "$P0_SKILL/scripts/p0_refresh.py" plan update target-before.json desired
 
 1. 保存目标快照。展示目标、模式、父节点、追加数量，以及可能被重建或删除的节点。用户已授权该目标、范围与操作时沿用授权。保存最终计划和已确认的 `planId`。
 2. 用 `testCaseDetail` 获取目标的新快照，保存业务 `data` 后运行下方命令。
-3. 返回 `pending` 时，把 `arguments` 交给返回的操作名所对应的搬山工具，并加上经核实的 `modifier`。每次调用后重新读取详情再运行同一计划。来源字段的变化单独计入回执。出现不符合计划的差异时检查差异路径与新快照，再决定范围。
+3. 返回 `pending` 时，保存这份操作 JSON，再把 `arguments` 交给对应的搬山工具，并加上经核实的 `modifier`。每次调用后重新读取详情，用 `--after-action` 带上刚发送的操作。返回 `awaiting_readback` 表示仍需回读。出现不符合计划的差异时，根据差异路径核对最新快照及实际回执。
 4. 返回 `verified` 后，保存结果和最终回读树。交付中标明实际生效的范围。全量 Markdown 一致时可用 case-lite 同步能力绑定本地基线。
 
 ```bash
 python3 "$P0_SKILL/scripts/p0_refresh.py" next writeback-plan.json target-now.json --approved "$P0_PLAN_ID"
+python3 "$P0_SKILL/scripts/p0_refresh.py" next writeback-plan.json target-now.json --approved "$P0_PLAN_ID" --after-action sent-action.json
 ```
 
-计划可识别已写入的有序前缀、已完成的删除和最终状态。更换计划或修订输入时重新预览。写请求超时先查目标的实际内容。结果仍不明时保留计划、最新快照和回执，待平台结果可确认后继续。计划核对以最近一次详细回读为准，写回期间协调同一目标的编辑。
+已发送的请求未完全反映在回读中时，`--after-action` 会保留等待状态。若已确认原请求失败或只完成一部分，可用原计划和新快照计算剩余操作。更换计划或修订输入时重新预览。来源字段的变化单独计入回执。
+
+搬山节点详情优先读取编辑房间缓存，有在线用户时，删除可能暂留在缓存中。应用于协同编辑中的用例集时，请协调参与者保存并退出相关编辑页面，再重新打开或回读核对。回执明确记录是节点详情一致，还是额外核对了重新打开后的结果。全量更新到空树时，先协调在线编辑者退出，编辑房间的最后退出保存会跳过空树。
 
 对完整回读可单独比较预期树与目标内容。
 

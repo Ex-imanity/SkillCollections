@@ -77,6 +77,7 @@ def main(argv=None) -> int:
     pending.add_argument("plan", type=Path)
     pending.add_argument("snapshot", type=Path)
     pending.add_argument("--approved", required=True)
+    pending.add_argument("--after-action", type=Path, help="saved action already sent to Banshan")
 
     args = parser.parse_args(argv)
     try:
@@ -94,7 +95,11 @@ def main(argv=None) -> int:
                 raise ValueError("choose --parent-id or --root for append and update")
             result = build_plan(args.mode, load(args.snapshot), load(args.tree), args.parent_id)
         else:
-            result = next_action(load(args.plan), load(args.snapshot), args.approved)
+            after_action = load(args.after_action) if args.after_action else None
+            if args.after_action and not isinstance(after_action, dict):
+                raise ValueError("after-action file must contain an action object")
+            result = next_action(load(args.plan), load(args.snapshot), args.approved,
+                                 after_action=after_action)
     except (ValueError, OSError, KeyError, TypeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2

@@ -80,6 +80,28 @@ class TreeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"1\.1.*执行步骤.*预期结果"):
             check_mapping(candidates, incomplete, {"100#p0": {"target": "1.1"}})
 
+    def test_mapping_reports_all_output_points_with_known_placeholders(self):
+        first = point("入口", "entry", 1)
+        second = point("通知", "message", 1)
+        first["children"][0]["children"][0]["data"]["text"] = "工具按配置验收"
+        second["children"][0]["children"][0]["data"]["text"] = "线上实际落位待回读"
+        original = [scenario("任务", "flow", first, second)]
+        candidates = extract_points(snapshot(*original))
+        mapping = {"100#entry": {"target": "1.1"}, "100#message": {"target": "1.2"}}
+        with self.assertRaises(ValueError) as error:
+            check_mapping(candidates, original, mapping)
+        for value in ("2 个测试点", "1.1.1.1", "1.2.1.1", "按配置验收", "线上实际落位待回读"):
+            self.assertIn(value, str(error.exception))
+
+    def test_mapping_accepts_concrete_expected_result_and_configuration_resource(self):
+        original = point("入口", "entry", 1, tag=True)
+        expected = copy.deepcopy(original)
+        expected["children"][0]["children"][0]["data"]["text"] = "按钮显示「开始」，点击进入录入页。"
+        expected["data"]["note"] = "原用例写了「按配置验收」，已核对上线文案。"
+        candidates = extract_points(snapshot(scenario("任务", "flow", original)))
+        tree = [scenario("任务", None, expected)]
+        self.assertEqual(1, check_mapping(candidates, tree, {"100#entry": {"target": "1.1"}})["testPoints"])
+
 
 class PublishTest(unittest.TestCase):
     def test_new_rejects_nonempty_target_and_accepts_created_empty_set(self):
@@ -147,3 +169,40 @@ class PublishTest(unittest.TestCase):
         plan = build_plan("update", current, desired)
         self.assertEqual([], plan["groups"])
         self.assertEqual("verified", next_action(plan, current, plan["planId"])["status"])
+
+    def test_dispatched_append_waits_for_the_whole_batch(self):
+        current = snapshot(scenario("任务", "flow"))
+        desired = [point("新增一", priority=1), point("新增二", priority=1)]
+        plan = build_plan("append", current, desired, "flow")
+        approved = plan["planId"]
+        sent = next_action(plan, current, approved)
+        waiting = next_action(plan, current, approved, after_action=sent)
+        self.assertEqual("awaiting_readback", waiting["status"])
+        self.assertNotIn("arguments", waiting)
+        self.assertEqual("batchAddNode", sent["operation"])
+
+        observed = copy.deepcopy(current)
+        children = observed["root"]["children"][0]["children"]
+        children.extend(assign_ids(desired[:1], "written"))
+        self.assertEqual("awaiting_readback", next_action(plan, observed, approved, after_action=sent)["status"])
+        # Resume a confirmed partial write only after the original request is resolved.
+        remaining = next_action(plan, observed, approved)
+        self.assertEqual("batchAddNode", remaining["operation"])
+        self.assertEqual(1, len(remaining["arguments"]["nodeTreeList"]))
+        children.extend(assign_ids(desired[1:], "later"))
+        self.assertEqual("verified", next_action(plan, observed, approved, after_action=remaining)["status"])
+
+    def test_older_snapshot_cannot_rewind_after_a_dispatched_delete(self):
+        before = snapshot(scenario("旧场景", "old", point("原步骤", "p0", 1)))
+        desired = [scenario("新场景", None, point("新步骤", priority=1))]
+        plan = build_plan("update", before, desired)
+        approved = plan["planId"]
+        staged = copy.deepcopy(before)
+        staged["root"]["children"].extend(assign_ids(desired, "new"))
+        sent = next_action(plan, staged, approved)
+        self.assertEqual("deleteNode", sent["operation"])
+        waiting = next_action(plan, before, approved, after_action=sent)
+        self.assertEqual("awaiting_readback", waiting["status"])
+        self.assertNotIn("operation", waiting)
+        with self.assertRaisesRegex(ValueError, "after-action"):
+            next_action(plan, staged, approved, after_action={**sent, "step": 999})

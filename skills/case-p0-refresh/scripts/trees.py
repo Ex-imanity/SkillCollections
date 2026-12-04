@@ -5,6 +5,7 @@ from collections.abc import Iterator
 
 WRITE_FIELDS = ("text", "resource", "priority", "note", "hyperLink", "hyperLinkTitle", "progress", "sourceDesc")
 CHECK_FIELDS = tuple(field for field in WRITE_FIELDS if field != "sourceDesc")
+EXPECTED_RESULT_PLACEHOLDERS = ("按配置验收", "线上实际落位待回读")
 
 
 def read_snapshot(snapshot: dict) -> tuple[int, dict]:
@@ -77,14 +78,20 @@ def check_mapping(candidates: dict, desired: list, dispositions: dict) -> dict:
     if missing or extra:
         raise ValueError(f"source mapping mismatch, missing: {sorted(missing)}, extra: {sorted(extra)}")
     points = set()
+    placeholder_issues = {}
     for path, node in walk(desired):
         node_fields(node)
         if "测试点" in resources(node):
             priority = node["data"].get("priority")
             if type(priority) is not int or priority != 1:
                 raise ValueError(f"{path}: output test point must have priority=1")
-            _check_point(path, node)
+            issues = _check_point(path, node)
+            if issues:
+                placeholder_issues[path] = issues
             points.add(path)
+    if placeholder_issues:
+        details = "\n".join(issue for issues in placeholder_issues.values() for issue in issues)
+        raise ValueError(f"{len(placeholder_issues)} 个测试点的预期结果含占位断言\n{details}")
     mapped = set()
     excluded = 0
     for key, entry in dispositions.items():
@@ -101,19 +108,26 @@ def check_mapping(candidates: dict, desired: list, dispositions: dict) -> dict:
     return {"candidates": len(candidates), "testPoints": len(points), "excluded": excluded}
 
 
-def _check_point(path: str, point: dict) -> None:
+def _check_point(path: str, point: dict) -> list[str]:
     steps = []
-    for _, branch in walk(point.get("children", [])):
+    issues = []
+    for position, branch in walk(point.get("children", [])):
         labels = resources(branch)
         if "测试点" in labels or "场景" in labels:
             raise ValueError(f"{path}: a test point cannot contain a scenario or test point")
         if "执行步骤" in labels:
             steps.append(branch)
+        if "预期结果" in labels:
+            text = node_fields(branch)["text"]
+            for phrase in EXPECTED_RESULT_PLACEHOLDERS:
+                if phrase in text:
+                    issues.append(f"{path}.{position} «{phrase}»")
     if not steps or any(
         not any("预期结果" in resources(child) for _, child in walk(step.get("children", [])))
         for step in steps
     ):
         raise ValueError(f"{path}: 测试点需要执行步骤以及对应的预期结果")
+    return issues
 
 
 def node_fields(node: dict) -> dict:

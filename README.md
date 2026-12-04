@@ -37,7 +37,7 @@ Skill 不应直接用于不具备相应权限的环境。
 | `case-design-strategy-skill` | 1.0.1 | 需求用例评审、覆盖度补充、边界/异常/权限/埋点分析 | [SKILL.md](skills/case-design-strategy-skill/SKILL.md) |
 | `case-lite` | 1.3.0 | 从飞书文档选章，生成小需求测试用例并支持搬山同步 | [README](skills/case-lite/README.md) |
 | `case-lite-lark` | 0.3.0 | 通过 lark-cli 选章生成用例并支持搬山同步，无需配置 stdio MCP | [README](skills/case-lite-lark/README.md) |
-| `case-p0-refresh` | 1.0.0 | 首次建立或增量更新专用 P0 回归用例集，支持不同写回范围 | [README](skills/case-p0-refresh/README.md) |
+| `case-p0-refresh` | 1.1.0 | 首次建立或增量更新专用 P0 回归用例集，核对实现冲突、场景与可执行断言 | [README](skills/case-p0-refresh/README.md) |
 | `case-reorganize` | 1.0.0 | 将搬山已有用例按业务链路合并和重组 | [SKILL.md](skills/case-reorganize/SKILL.md) |
 | `context-resilient-task` | 1.10.0 | 文件化 MRS 跨会话恢复与问题召回，支持嵌套 slot、旧布局兼容和可回滚迁移 | [README](skills/context-resilient-task/README.md) |
 | `cross-agent-review` | 2.6.0 | 本地 Agent 带证据四方互审（Codex/ClaudeCode/Antigravity/Grok），核对目录职责、复用语义及 CR 逐项闭环，支持超时续跑 | [README](skills/cross-agent-review/README.md) |
