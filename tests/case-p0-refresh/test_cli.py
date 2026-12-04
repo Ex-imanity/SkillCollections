@@ -27,13 +27,22 @@ class StandaloneTest(unittest.TestCase):
                 self.assertEqual(0, result.returncode, result.stderr)
                 return json.loads(result.stdout)
 
-            save("mixed.json", snapshot(scenario("任务", "flow", point("可纳入", "old", 1)), case_id=101))
+            save("mixed.json", snapshot(scenario("任务", "flow", point("可纳入", "old", 1),
+                                                 point("未标", "unmarked"), point("普通", "p1", 2)), case_id=101))
             save("baseline.json", snapshot(scenario("历史任务", "baseline", point("旧", "hist")), case_id=99))
             first = run("extract", "mixed.json")
             self.assertEqual(["101#old"], list(first["candidates"]))
+            self.assertEqual(3, first["sources"][0]["counts"]["totalTestPoints"])
+            self.assertEqual(1, first["sources"][0]["counts"]["unmarkedTestPoints"])
             update = run("extract", "mixed.json", "--baseline", "baseline.json", "--whole-baseline")
             self.assertCountEqual(["101#old", "99#hist"], update["candidates"])
-            desired = [scenario("整理后", None, point("可纳入", priority=1))]
+
+            (target / "full.md").write_text(
+                "## 场景1：整理后\n\n### 测试点1.1：可纳入\n\n**执行步骤**\n1. 执行操作\n\n**预期结果**\n1. 可观察结果\n",
+                encoding="utf-8",
+            )
+            save("meta.json", {"1.1": {"expectedResource": ["参考线上配置"]}})
+            desired = run("build-tree", "full.md", "--meta", "meta.json")
             save("inventory.json", first)
             save("map.json", {"101#old": {"target": "1.1"}})
             save("tree.json", desired)
@@ -47,6 +56,12 @@ class StandaloneTest(unittest.TestCase):
             save("sent.json", action)
             self.assertEqual("awaiting_readback", run("next", "plan.json", "empty.json", "--approved",
                                                     plan["planId"], "--after-action", "sent.json")["status"])
-            save("after.json", snapshot(*assign_ids(desired, "new")))
+            after_nodes = assign_ids(desired, "new")
+            after_nodes[0]["children"][0]["data"]["progress"] = 1
+            save("after.json", snapshot(*after_nodes))
             self.assertEqual("verified", run("next", "plan.json", "after.json", "--approved",
                                             plan["planId"], "--after-action", "sent.json")["status"])
+            self.assertEqual(1, run("verify", "tree.json", "after.json")["testPoints"])
+            save("sub-tree.json", desired[0]["children"])
+            self.assertEqual(1, run("verify", "sub-tree.json", "after.json",
+                                    "--parent-id", after_nodes[0]["data"]["id"])["testPoints"])

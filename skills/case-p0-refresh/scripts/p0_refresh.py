@@ -7,10 +7,28 @@ from pathlib import Path
 
 if __package__:
     from .publish import build_plan, next_action
-    from .trees import check_mapping, check_readback, extract_points, read_snapshot, resources, walk
+    from .trees import (
+        build_tree_from_markdown,
+        check_mapping,
+        check_readback,
+        extract_points,
+        find_children,
+        read_snapshot,
+        resources,
+        walk,
+    )
 else:
     from publish import build_plan, next_action
-    from trees import check_mapping, check_readback, extract_points, read_snapshot, resources, walk
+    from trees import (
+        build_tree_from_markdown,
+        check_mapping,
+        check_readback,
+        extract_points,
+        find_children,
+        read_snapshot,
+        resources,
+        walk,
+    )
 
 
 def load(path: Path):
@@ -32,16 +50,27 @@ def inventory(args) -> dict:
         whole_set = path == args.baseline and args.whole_baseline
         candidates = extract_points(snapshot, whole_set=whole_set)
         unclassified = []
+        total_points = 0
         excluded = 0
+        unmarked = 0
         for position, node in walk(root["children"]):
             labels, priority = resources(node), node["data"].get("priority")
             if "测试点" in labels:
-                excluded += type(priority) is int and priority > 1
+                total_points += 1
+                if priority is None:
+                    unmarked += 1
+                elif type(priority) is int and priority > 1:
+                    excluded += 1
             elif type(priority) is int and priority == 1:
                 unclassified.append(position)
         result["sources"].append({
             "caseId": case_id, "file": str(path), "baseline": path == args.baseline,
-            "counts": {"candidates": len(candidates), "markedNonP0": excluded},
+            "counts": {
+                "totalTestPoints": total_points,
+                "candidates": len(candidates),
+                "markedNonP0": excluded,
+                "unmarkedTestPoints": unmarked,
+            },
             "unclassifiedP0Paths": unclassified,
         })
         result["candidates"].update(candidates)
@@ -56,14 +85,21 @@ def main(argv=None) -> int:
     extract.add_argument("--baseline", type=Path)
     extract.add_argument("--whole-baseline", action="store_true")
 
+    build_tree = commands.add_parser("build-tree", help="convert a full.md review draft into a P0 node-tree.json")
+    build_tree.add_argument("markdown", type=Path)
+    build_tree.add_argument("--meta", type=Path, help="optional JSON metadata keyed by test point path")
+
     check = commands.add_parser("check", help="check the intended P0 tree and source dispositions")
     check.add_argument("inventory", type=Path)
     check.add_argument("tree", type=Path)
     check.add_argument("mapping", type=Path)
+    check.add_argument("--allow-local-supplements", action="store_true",
+                       help="include local supplements explicitly approved for this round")
 
-    verify = commands.add_parser("verify", help="compare an intended full tree to a readback")
+    verify = commands.add_parser("verify", help="compare an intended full tree or branch to a readback")
     verify.add_argument("tree", type=Path)
     verify.add_argument("snapshot", type=Path)
+    verify.add_argument("--parent-id", help="verify only the children under a specific parent node ID")
 
     plan = commands.add_parser("plan", help="preview a new-case, append, or in-place writeback")
     plan.add_argument("mode", choices=("new", "append", "update"))
@@ -85,11 +121,15 @@ def main(argv=None) -> int:
             if not (args.snapshots or args.baseline):
                 raise ValueError("provide at least one case snapshot")
             result = inventory(args)
+        elif args.action == "build-tree":
+            meta = load(args.meta) if args.meta else None
+            result = build_tree_from_markdown(args.markdown.read_text(encoding="utf-8"), meta=meta)
         elif args.action == "check":
-            result = check_mapping(load(args.inventory)["candidates"], load(args.tree), load(args.mapping))
+            result = check_mapping(load(args.inventory)["candidates"], load(args.tree), load(args.mapping),
+                                   allow_local_supplements=args.allow_local_supplements)
         elif args.action == "verify":
             _, root = read_snapshot(load(args.snapshot))
-            result = check_readback(load(args.tree), root["children"])
+            result = check_readback(load(args.tree), find_children(root, args.parent_id))
         elif args.action == "plan":
             if args.mode != "new" and not (args.root or args.parent_id):
                 raise ValueError("choose --parent-id or --root for append and update")

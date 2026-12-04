@@ -45,6 +45,35 @@ def _own_match(old: dict, desired: dict) -> bool:
                if field != "progress" or field in right)
 
 
+def _same_subtree(old: dict, desired: dict) -> bool:
+    old_children = old["children"]
+    new_children = desired.get("children", [])
+    return (_own_match(old, desired) and len(old_children) == len(new_children)
+            and all(_same_subtree(left, right) for left, right in zip(old_children, new_children)))
+
+
+def _matching_sibling(before: list, desired: dict, cursor: int, reserved_ids: set,
+                      matched_before: set) -> int | None:
+    desired_id = desired["data"].get("id")
+    candidates = [
+        index for index, old in enumerate(before)
+        if index not in matched_before
+        and (desired_id is not None or old["data"]["id"] not in reserved_ids)
+        and _own_match(old, desired)
+    ]
+    if not any(index >= cursor for index in candidates):
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+
+    # Include earlier unmatched siblings so moving a node does not repurpose a later same-title ID.
+    exact = [index for index in candidates if _same_subtree(before[index], desired)]
+    if len(exact) == 1:
+        return exact[0] if exact[0] >= cursor else None
+    ids = [before[index]["data"]["id"] for index in candidates]
+    raise ValueError(f"ambiguous sibling {desired['data']['text']!r}: supply its target node id from {ids}")
+
+
 def _change_group(parent_id, before: list, after: list) -> dict:
     removed = [
         {"nodeId": node["data"]["id"], "title": node["data"]["text"], "nodes": sum(1 for _ in walk([node]))}
@@ -54,15 +83,28 @@ def _change_group(parent_id, before: list, after: list) -> dict:
 
 
 def _changes(parent_id, before: list, desired: list) -> list[dict]:
+    if len(before) == len(desired) and all(
+        _same_subtree(old, updated) for old, updated in zip(before, desired)
+    ):
+        return []
     groups = []
-    prefix = 0
-    for old, updated in zip(before, desired):
-        if not _own_match(old, updated):
+    matched_before = set()
+    cursor = 0
+    matched_desired = 0
+    reserved_ids = {node["data"]["id"] for node in desired if node["data"].get("id") is not None}
+    for updated in desired:
+        found = _matching_sibling(before, updated, cursor, reserved_ids, matched_before)
+        if found is None:
             break
+        old = before[found]
+        matched_before.add(found)
         groups.extend(_changes(old["data"]["id"], old["children"], updated.get("children", [])))
-        prefix += 1
-    if prefix < max(len(before), len(desired)):
-        groups.append(_change_group(parent_id, before[prefix:], desired[prefix:]))
+        cursor = found + 1
+        matched_desired += 1
+    removed = [node for index, node in enumerate(before) if index not in matched_before]
+    added = desired[matched_desired:]
+    if removed or added:
+        groups.append(_change_group(parent_id, removed, added))
     return groups
 
 
@@ -141,7 +183,7 @@ def next_action(plan: dict, snapshot: dict, approval: str, *, after_action: dict
     def matches() -> bool:
         nonlocal closest
         count, error = difference(expected, observed, original_ids=originals)
-        if count >= closest[0]:
+        if count > closest[0]:
             closest = count, error
         return not error
 

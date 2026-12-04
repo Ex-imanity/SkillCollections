@@ -8,12 +8,14 @@
 
 ## 提取及处理
 
+以下命令中的 `$P0_SKILL` 指本技能安装目录。
+
 ```bash
 python3 "$P0_SKILL/scripts/p0_refresh.py" extract source-a.json source-b.json > inventory.json
 python3 "$P0_SKILL/scripts/p0_refresh.py" extract source-a.json --baseline baseline.json --whole-baseline > inventory.json
 ```
 
-第二条例子适用于用户确认的整集 P0 历史基线。以逐条标记为准的基线省略 `--whole-baseline`。脚本提取 `resource` 含「测试点」且 `priority=1` 的节点，整集基线模式额外纳入无优先级的测试点。输出 `unclassifiedP0Paths` 供复核标了 P0 但缺测试点类型的节点。用户确认节点性质后补齐类型再提取，保存原始快照。
+第二条例子适用于用户确认的整集 P0 历史基线。以逐条标记为准的基线省略 `--whole-baseline`。脚本提取 `resource` 含「测试点」且 `priority=1` 的节点，整集基线模式额外纳入无优先级的测试点。`counts` 输出 `totalTestPoints`、`candidates`、`markedNonP0` 与 `unmarkedTestPoints` 便于核对范围口径；同时输出 `unclassifiedP0Paths` 供复核标了 P0 但缺测试点类型的节点。用户确认节点性质后补齐类型再提取，保存原始快照。
 
 1. 按[逻辑评审规则](logic-review.md)核对适用范围、源用例冲突、目标实现和生产配置。每个候选记录保留、改写、合并或排除的结果及依据。
 2. 先出场景目录，检查每条主链路能从用户入口走到实际要验证的结果。再按目录定稿步骤和预期，更新交叉引用和来源映射。
@@ -27,15 +29,34 @@ python3 "$P0_SKILL/scripts/p0_refresh.py" extract source-a.json --baseline basel
 
 ## 校验用例和映射
 
-在评审稿生成与场景结构一致的 `node-tree.json`。保证测试点步骤和预期都存在，优先级使用整数 `1`，保留相关配置标签、说明和链接。可调用已安装的 case-lite-lark 做 Markdown dry-run，再补入节点树元数据并对照。只有局部发布时，仍用本轮完整评审树执行来源核验，再从该树导出已确认范围的写回载荷。
+在评审稿定稿后，用 `build-tree` 从编号式 `full.md` 生成 `node-tree.json`。支持多级场景、测试点、可选前置条件、执行步骤和预期结果。同级编号按文档顺序从 1 连续排列，标题编号与输出节点路径保持一致。标题或元数据显式标为非 P0 的测试点须先核对范围。可用 `--meta` 按测试点位置注入配置标签、备注、链接或额外 `resource`。
 
-来源表中的每个候选必须映射到一个最终序号路径，或有明确排除理由。合并时把多个来源键指向同一路径。用源节点 ID 定位，缺 ID 时使用冻结快照内的节点路径。
+```bash
+python3 "$P0_SKILL/scripts/p0_refresh.py" build-tree full.md --meta meta.json > node-tree.json
+```
+
+`meta.json`（可选）按输出树中的测试点路径（如 `"1.1.1"`）键控：
+
+```json
+{
+  "1.1.1": {
+    "expectedResource": ["参考线上配置"],
+    "note": "已核对生产发布值"
+  }
+}
+```
+
+手工构造或转换 `node-tree.json` 时，顶层为搬山节点数组；每个节点为 `{"data": {"text": "...", "resource": [...], ...}, "children": [...]}`，测试点必须带 `"resource": ["测试点", ...]`、整数 `"priority": 1`，并包含带 `"执行步骤"` 与 `"预期结果"` 标签的后代节点（可按需保留独立 `"前置条件"` 节点）。如已安装 `case-lite-lark`，也可额外执行 Markdown dry-run 对照。只有局部发布时，仍用本轮完整评审树执行来源核验，再从该树导出已确认范围的写回载荷。
+
+来源表中的每个搬山候选必须映射到最终序号路径（单条用 `target`，1 拆 N 用 `targets`），或给出明确排除 `reason`。合并时把多个来源键指向同一路径。用源节点 ID 定位，缺 ID 时使用冻结快照内的节点路径。用户明确将本地补充用例纳入本轮 P0 范围时，用 `local:<标识>` 声明 `source` 与目标路径，并在校验时添加 `--allow-local-supplements`。
 
 ```json
 {
   "101#node-a": {"target": "1.1.1"},
   "102#node-b": {"target": "1.1.1"},
-  "102/path/2.1": {"reason": "该入口已于目标版本下线"}
+  "102#node-c": {"targets": ["1.1.2", "1.2.1"]},
+  "102/path/2.1": {"reason": "该入口已于目标版本下线"},
+  "local:combo-1": {"target": "2.1.1", "source": "本地补充用例：多操作组合顺序"}
 }
 ```
 
@@ -43,6 +64,6 @@ python3 "$P0_SKILL/scripts/p0_refresh.py" extract source-a.json --baseline basel
 python3 "$P0_SKILL/scripts/p0_refresh.py" check inventory.json node-tree.json source-map.json
 ```
 
-脚本会报告命中已知配置占位短语的测试点数和预期节点路径。结合逻辑评审核对其它同义占位、测试前提、跨场景矛盾和重复覆盖。
+脚本会报告命中常见占位短语的测试点数和预期节点路径。「列表显示『待确认』状态」等明确引用页面文案的断言可以通过。缺少判定值的分支登记在审计中，定稿仅包含已有可执行断言的步骤。逻辑评审还要核对同义占位、测试前提、跨场景矛盾和重复覆盖。
 
 在项目 `docs/` 交付范围、合入数、排除数、冲突裁决、未补证据和场景目录。必要时提供独立测试手册，记录容易忘记的触发规则、测试数据、取证位置和临时策略。MRS 维护恢复所需的状态和资料引用。交付前在用户的审阅环境核对文件链接及锚点。写回后用回执记录可作为下轮输入的目标集、已处理源集或截止时间，以及回读结果。
