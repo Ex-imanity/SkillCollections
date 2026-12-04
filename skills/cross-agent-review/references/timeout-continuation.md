@@ -5,6 +5,11 @@ changes is a new counted gate with prior findings and new evidence in its reques
 Codex, Grok, ClaudeCode, and Antigravity support this exception. Any other peer
 primary uses the same source `to_<peer>` adapter for its reviewer route.
 
+In `--mode review-and-fix`, a timeout can retain continuation eligibility while
+the dedicated worktree still matches the clean baseline. The continuation also
+binds the authorized edit paths. A timeout with partial changes leaves the
+checkout for primary inspection and produces a `fix_incomplete` handoff.
+
 ## Start with recoverable identity
 
 From the skill directory, start the usual Grok gate. Pass every actual reviewed

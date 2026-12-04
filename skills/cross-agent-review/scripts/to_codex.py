@@ -29,6 +29,8 @@ from .continuation import ReviewContinuation
 from .review_progress import LiveReviewProgress, ReviewObservation
 from .review_subprocess import ReviewProcessError, decode_output, run_tracked_subprocess
 
+from .review_fix import REVIEW_MODE, add_review_mode_arguments, resolve_review_fix, worktree_env
+
 from .common import (
     ReviewResult,
     _CODEX_EVENT_TYPES,
@@ -593,6 +595,8 @@ def codex_review_gate(
     resume: bool = False,
     artifact_paths: Optional[list] = None,
     session_help_runner: Optional[Callable] = None,
+    mode: str = REVIEW_MODE,
+    write_paths: Optional[list] = None,
 ) -> ReviewResult:
     """End-to-end single Codex reviewer gate (any primary -> Codex).
 
@@ -602,6 +606,14 @@ def codex_review_gate(
     same unattended full-access execution contract as the Claude direction.
     """
     sensitive_values = _known_sensitive_values(settings_path, os.environ)
+    try:
+        fix = resolve_review_fix(
+            mode, cd, write_paths, [handoff_dir, marker_path, cost_log_path, output_path]
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        return ReviewResult("setup_failure", None, {
+            "detail": _redact_sensitive_text(str(exc), sensitive_values)
+        }, 1)
     try:
         requested_model = validate_requested_model(model)
         if (not isinstance(timeout_seconds, (int, float)) or isinstance(timeout_seconds, bool)
@@ -668,9 +680,19 @@ def codex_review_gate(
             "last_message_path": last_message_path,
             "argv": argv,
             "prompt": build_reviewer_prompt(
-                ("Continue the SAME unfinished review in this original session. "
-                 "Use its saved progress; do not start a new independent review.\n\n" if resume else "")
-                + request_prompt),
+                (
+                    (
+                        "Continue the SAME unfinished review-and-fix gate in this original session. "
+                        "Use its saved progress, edit only the explicitly authorized files in the "
+                        "dedicated worktree, and do not start a new independent review.\n\n"
+                        if fix is not None
+                        else "Continue the SAME unfinished review in this original session. "
+                        "Use its saved progress; do not start a new independent review.\n\n"
+                    )
+                    if resume
+                    else ""
+                )
+                + request_prompt, fix=fix),
         }
 
     def invoke(state: object) -> ReviewResult:
@@ -680,6 +702,7 @@ def codex_review_gate(
             list(payload.get("argv") or []),
             last_message_path,
             runner=runner,
+            env=worktree_env(os.environ) if fix is not None else None,
             timeout_seconds=timeout_seconds,
             prompt=payload.get("prompt"),
             progress_context={
@@ -714,6 +737,7 @@ def codex_review_gate(
         prepare=prepare,
         cleanup=cleanup,
         continuation=continuation,
+        fix=fix,
     )
 
 
@@ -734,6 +758,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model")
     parser.add_argument("--resume", action="store_true", help="Continue this gate's recorded timeout in its original session")
     parser.add_argument("--artifact-path", action="append", default=[], dest="artifact_paths")
+    add_review_mode_arguments(parser)
     return parser
 
 
@@ -757,6 +782,8 @@ def main(argv: Optional[list] = None) -> int:
         resume=args.resume,
         artifact_paths=args.artifact_paths,
         session_help_runner=subprocess.run,
+        mode=args.mode,
+        write_paths=args.write_path,
     )
     payload = {
         "status": result.status,
@@ -773,6 +800,10 @@ def main(argv: Optional[list] = None) -> int:
             else result.envelope.get("handoff_path")
         ),
     }
+    if "fix" in result.envelope:
+        payload["fix"] = result.envelope["fix"]
+    if (args.mode != REVIEW_MODE or args.write_path) and result.status == "setup_failure" and not payload["handoff_path"]:
+        payload["detail"] = result.envelope.get("detail")
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
     return 0 if result.status == "success" else 1
 

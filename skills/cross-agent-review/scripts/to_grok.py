@@ -35,6 +35,8 @@ from .continuation import ReviewContinuation
 from .review_progress import LiveReviewProgress, ReviewObservation, safe_label
 from .review_subprocess import ReviewProcessError, decode_output, run_tracked_subprocess
 
+from .review_fix import REVIEW_MODE, add_review_mode_arguments, resolve_review_fix, worktree_env
+
 from .common import (
     MODEL_FLAG,
     ReviewResult,
@@ -725,6 +727,8 @@ def grok_review_gate(
     resume: bool = False,
     artifact_paths: Optional[list] = None,
     session_help_runner: Optional[Callable] = None,
+    mode: str = REVIEW_MODE,
+    write_paths: Optional[list] = None,
 ) -> ReviewResult:
     """End-to-end single Grok reviewer gate (any primary -> Grok).
 
@@ -734,6 +738,14 @@ def grok_review_gate(
     Every segment remains time bounded and audited. Grok has no provider USD cap.
     """
     sensitive_values = _grok_sensitive_values(settings_path, explicit_env)
+    try:
+        fix = resolve_review_fix(
+            mode, cd, write_paths, [handoff_dir, marker_path, cost_log_path, output_path]
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        return ReviewResult("setup_failure", None, {
+            "detail": _redact_sensitive_text(str(exc), sensitive_values)
+        }, 1)
     grok_home = (explicit_env or {}).get("GROK_HOME") or os.environ.get("GROK_HOME") or os.path.expanduser("~/.grok")
     continuation = ReviewContinuation(resume=resume, cwd=cd, artifact_paths=artifact_paths or [],
                                       session_store=grok_home)
@@ -792,12 +804,21 @@ def grok_review_gate(
         # does not burn an attempt or emit a false review_started.
         prompt = request_prompt
         if resume:
-            prompt = ("Continue the SAME unfinished review from the saved conversation. "
-                      "Reuse your inspection progress and findings, check any remaining evidence, "
-                      "and finish with the self-contained verdict. This is a timeout continuation; "
-                      "the original scope and reviewed files are unchanged. Do not start a new review "
-                      "or modify primary-owned files.\n\nOriginal request (unchanged):\n\n" + prompt)
-        prompt_path = _create_prompt_file(marker_dir, build_reviewer_prompt(prompt))
+            if fix is None:
+                prompt = ("Continue the SAME unfinished review from the saved conversation. "
+                          "Reuse your inspection progress and findings, check any remaining evidence, "
+                          "and finish with the self-contained verdict. This is a timeout continuation; "
+                          "the original scope and reviewed files are unchanged. Do not start a new review "
+                          "or modify primary-owned files.\n\nOriginal request (unchanged):\n\n" + prompt)
+            else:
+                prompt = ("Continue the SAME unfinished review-and-fix gate from the saved conversation. "
+                          "Reuse your inspection progress and findings, edit only the explicitly authorized "
+                          "files in the dedicated worktree to fix proven findings, run focused verification, "
+                          "and finish with the self-contained verdict. This is a timeout continuation; "
+                          "the original snapshot and authorized write scope are unchanged. Do not start a "
+                          "new review or modify files outside the authorized scope.\n\nOriginal request (unchanged):\n\n"
+                          + prompt)
+        prompt_path = _create_prompt_file(marker_dir, build_reviewer_prompt(prompt, fix=fix))
         try:
             argv = build_grok_command(
                 prompt_file=prompt_path,
@@ -825,7 +846,7 @@ def grok_review_gate(
         return run_grok_review(
             list(payload.get("argv") or []),
             runner=runner,
-            env=payload.get("env"),
+            env=worktree_env(payload["env"]) if fix is not None else payload.get("env"),
             timeout_seconds=timeout_seconds,
             progress_context={
                 "gate_id": gate_id,
@@ -860,6 +881,7 @@ def grok_review_gate(
         prepare=prepare,
         cleanup=cleanup,
         continuation=continuation,
+        fix=fix,
     )
 
 
@@ -885,6 +907,7 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="Continue this gate's recorded timeout in its original session; no new attempt")
     parser.add_argument("--artifact-path", action="append", default=[], dest="artifact_paths",
                         help="File under review, relative to --cd; hash must match on continuation (repeatable)")
+    add_review_mode_arguments(parser)
     return parser
 
 
@@ -908,6 +931,8 @@ def main(argv: Optional[list] = None) -> int:
         resume=args.resume,
         artifact_paths=args.artifact_paths,
         session_help_runner=subprocess.run,
+        mode=args.mode,
+        write_paths=args.write_path,
     )
     payload = {
         "status": result.status,
@@ -924,6 +949,10 @@ def main(argv: Optional[list] = None) -> int:
             else result.envelope.get("handoff_path")
         ),
     }
+    if "fix" in result.envelope:
+        payload["fix"] = result.envelope["fix"]
+    if (args.mode != REVIEW_MODE or args.write_path) and result.status == "setup_failure" and not payload["handoff_path"]:
+        payload["detail"] = result.envelope.get("detail")
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
     return 0 if result.status == "success" else 1
 

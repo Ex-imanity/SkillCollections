@@ -33,6 +33,8 @@ from .continuation import ReviewContinuation
 from .review_progress import LiveReviewProgress
 from .review_subprocess import ReviewProcessError, run_streaming_subprocess
 
+from .review_fix import REVIEW_MODE, add_review_mode_arguments, resolve_review_fix, worktree_env
+
 from .common import (
     DEFAULT_SETTINGS_PATH,
     MODEL_FLAG,
@@ -1394,9 +1396,23 @@ def agy_review_gate(
     artifact_paths: Optional[list] = None,
     agy_home: Optional[str] = None,
     log_file: Optional[str] = None,
+    mode: str = REVIEW_MODE,
+    write_paths: Optional[list] = None,
 ) -> ReviewResult:
     """End-to-end single Antigravity reviewer gate (any primary -> Antigravity)."""
     sensitive_values = _agy_sensitive_values(settings_path, explicit_env)
+    try:
+        fix = resolve_review_fix(
+            mode, cd, write_paths, [
+                handoff_dir, marker_path, cost_log_path, output_path,
+                _validate_log_file_path(log_file, cd) if mode != REVIEW_MODE else None,
+            ],
+            add_dirs=add_dirs,
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        return ReviewResult("setup_failure", None, {
+            "detail": _redact_sensitive_text(str(exc), sensitive_values)
+        }, 1)
     try:
         requested_model = validate_requested_model(model)
         if not isinstance(timeout_seconds, (int, float)) or isinstance(timeout_seconds, bool):
@@ -1480,13 +1496,24 @@ def agy_review_gate(
             continuation.require_history()
         prompt = request_prompt
         if resume:
-            prompt = (
-                "Continue the SAME unfinished review in this original session. "
-                "Reuse your inspection progress and findings, check any remaining evidence, "
-                "and finish with the self-contained verdict. This is a timeout continuation; "
-                "the original scope and reviewed files are unchanged. Do not start a new review "
-                "or modify primary-owned files.\n\nOriginal request (unchanged):\n\n" + prompt
-            )
+            if fix is None:
+                prompt = (
+                    "Continue the SAME unfinished review in this original session. "
+                    "Reuse your inspection progress and findings, check any remaining evidence, "
+                    "and finish with the self-contained verdict. This is a timeout continuation; "
+                    "the original scope and reviewed files are unchanged. Do not start a new review "
+                    "or modify primary-owned files.\n\nOriginal request (unchanged):\n\n" + prompt
+                )
+            else:
+                prompt = (
+                    "Continue the SAME unfinished review-and-fix gate in this original session. "
+                    "Reuse your inspection progress and findings, edit only the explicitly authorized "
+                    "files in the dedicated worktree to fix proven findings, run focused verification, "
+                    "and finish with the self-contained verdict. This is a timeout continuation; "
+                    "the original snapshot and authorized write scope are unchanged. Do not start a "
+                    "new review or modify files outside the authorized scope.\n\nOriginal request (unchanged):\n\n"
+                    + prompt
+                )
         argv = build_agy_command(
             agy_executable=agy_executable,
             add_dirs=resolved_add_dirs,
@@ -1503,7 +1530,7 @@ def agy_review_gate(
         return {
             "argv": argv,
             "env": child_env,
-            "prompt": build_reviewer_prompt(prompt),
+            "prompt": build_reviewer_prompt(prompt, fix=fix),
         }
 
     def invoke(state: object) -> ReviewResult:
@@ -1518,7 +1545,7 @@ def agy_review_gate(
         return run_agy_review(
             list(payload.get("argv") or []),
             runner=runner,
-            env=payload.get("env"),
+            env=worktree_env(payload["env"]) if fix is not None else payload.get("env"),
             timeout_seconds=timeout_seconds,
             prompt=payload.get("prompt"),
             cwd=working_dir,
@@ -1543,6 +1570,7 @@ def agy_review_gate(
         provider="agy",
         prepare=prepare,
         continuation=continuation,
+        fix=fix,
     )
 
 
@@ -1579,6 +1607,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="artifact_paths",
         help="File under review, relative to --cd; required for Antigravity timeout continuation (repeatable)",
     )
+    add_review_mode_arguments(parser)
     return parser
 
 
@@ -1604,6 +1633,8 @@ def main(argv: Optional[list] = None) -> int:
         resume=args.resume,
         artifact_paths=args.artifact_paths,
         log_file=args.log_file,
+        mode=args.mode,
+        write_paths=args.write_path,
     )
     raw_session_id = result.envelope.get("session_id")
     valid_session_id = _validate_uuid(raw_session_id)
@@ -1635,6 +1666,10 @@ def main(argv: Optional[list] = None) -> int:
         "output_path": safe_output,
         "handoff_path": safe_handoff,
     }
+    if "fix" in result.envelope:
+        payload["fix"] = result.envelope["fix"]
+    if (args.mode != REVIEW_MODE or args.write_path) and result.status == "setup_failure" and not payload["handoff_path"]:
+        payload["detail"] = result.envelope.get("detail")
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
     return 0 if result.status == "success" else 1
 

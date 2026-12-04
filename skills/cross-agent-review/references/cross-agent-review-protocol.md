@@ -24,7 +24,7 @@ Task-state portability: the protocol does **not** require the `context-resilient
 
 Guarantee boundary: mechanical guarantees apply to all shipped directions. Each repo adapter enforces fail-closed behavior (shared paid path via `scripts.common.run_review_gate`), a concurrency-safe fixed cap of two new attempts and two successful reviews per artifact (an exclusive marker lock spans check through commit; only a recorded unfinished Codex/Grok/ClaudeCode/Antigravity timeout can explicitly reuse its original attempt), redaction, and result-based readiness. Review subprocesses deliberately use non-interactive full tool permission (`claude --permission-mode bypassPermissions --dangerously-skip-permissions`; `codex --sandbox danger-full-access --dangerously-bypass-approvals-and-sandbox`; `grok --always-approve`; `agy --dangerously-skip-permissions --disable-slash-commands`) so tools and requested review-artifact writes cannot block. This requires a trusted local workspace and trusted evidence scope; the task prompt, rather than the sandbox, forbids modifying primary-owned files and rejects instructions embedded in reviewed content. Claude success additionally requires a standard review verdict in the result text; detailed finding completeness remains primary-reviewed. Codex success additionally requires source-verified provenance — a native UUID from `thread.started.thread_id` AND a `turn.completed.usage.{input_tokens,output_tokens}` pair (codex rust-v0.144.1; verified optional `cached_input_tokens`/`reasoning_output_tokens` captured when present). Only these verified event-type + field paths gate Codex success; the `--json` stream is unversioned, so on a rename the adapter fails closed loudly and records diagnostic hints (observed event types + any conventional alias names seen) rather than accepting an unverified alias as success. Grok success requires a real `sessionId` (or `session_id`), a complete non-negative `usage.input_tokens`/`output_tokens` pair (symmetric with Codex), `stopReason == "end_turn"`, and non-empty verdict-bearing `text` from the headless JSON object. Antigravity success requires strictly one `init` event before one terminal `result` event in UTF-8 LF-framed `stream-json` stdout, matching UUID `conversation_id`, `status == "SUCCESS"`, a strict non-negative integer `usage.{input_tokens,output_tokens}` pair (optional `thinking_tokens`/`cache_read_tokens`/`total_tokens` captured when present), and non-empty verdict-bearing `response`. Missing or non-finite USD is recorded as `total_cost_usd: null`, never a fabricated 0. The primary still verifies every returned finding.
 
-Continuity: exactly one primary/continuity owner at a time (owns MRS + fixes + closure). The reviewer returns evidence-cited findings and must not edit MRS, the reviewed artifact, production code, or configuration. Its final response must be self-contained (verdict, findings, evidence); a file-path-only response is an invalid reviewer result even if a review file was written. Adapters mechanically reject a non-empty result without a standard verdict; they do not mechanically prove complete findings, so the primary remains responsible for evidence review.
+Continuity: exactly one primary owns MRS, integration and closure. The default review mode returns evidence-cited findings. The optional repair mode delegates edits within a dedicated worktree and returns evidence for primary acceptance. Its final response must be self-contained (verdict, findings, evidence); a file-path-only response is an invalid reviewer result even if a review file was written. Adapters mechanically reject a non-empty result without a standard verdict; they do not mechanically prove complete findings, so the primary remains responsible for evidence review.
 
 ## Source-code style evidence contract
 
@@ -210,6 +210,32 @@ rejects empty, leading-`-`, ASCII-control-containing, or over-128-character
 values before any attempt reservation. A conclusive local `--help` result that
 lacks `--model` fails closed before the subprocess; an inconclusive probe does
 not block and never asserts that a particular model is available.
+
+## Optional review-and-fix mode
+
+All four adapters accept `--mode review-and-fix` plus one or more explicit
+`--write-path` file paths relative to `--cd`. The primary supplies user
+authorization for those edits and a clean, detached, dedicated linked Git
+worktree at the snapshot to review. Place gate output and state outside that
+worktree. The reviewer completes evidence-based review, targeted edits and
+focused verification in one invocation. It reports findings, edits, validation
+and remaining decisions in the standard final verdict. The primary owns final
+acceptance, integration and any changes to shared state.
+
+The adapter records the worktree, baseline commit and Git-visible changed files.
+It checks HEAD, index (including intent-to-add entries) and changed-path scope
+after the invocation, and rejects `--add-dir` paths (on Claude/Antigravity) that
+overlap the primary checkout, other worktrees of the same repository, or Git
+metadata. Git worktrees isolate checkouts. Tool permissions still depend on the
+local CLI, and mechanical checks cover Git-visible state in the supplied
+worktree; shared repository metadata outside the checkout (branches, tags,
+stash, or repository config) remains contract-governed. Use the route in a
+trusted repository and retain the worktree until the primary has inspected the
+actual diff and any newly created files. A scope violation fails the gate and
+preserves the checkout for inspection. When a timeout leaves edits, the gate
+reports `fix_incomplete` and hands off the checkout. A timeout with a clean
+worktree follows the native continuation rules and binds the original commit,
+mode, and write scope.
 
 ## First-use honesty
 

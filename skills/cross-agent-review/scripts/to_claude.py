@@ -32,6 +32,8 @@ from .continuation import ReviewContinuation
 from .review_progress import LiveReviewProgress, ReviewObservation, safe_label
 from .review_subprocess import ReviewProcessError, decode_output, run_tracked_subprocess
 
+from .review_fix import REVIEW_MODE, add_review_mode_arguments, resolve_review_fix, worktree_env
+
 from .common import (
     DEFAULT_SETTINGS_PATH,
     _read_env_block,
@@ -644,6 +646,8 @@ def review_gate(
     resume: bool = False,
     artifact_paths: Optional[list] = None,
     session_help_runner: Optional[Callable] = None,
+    mode: str = REVIEW_MODE,
+    write_paths: Optional[list] = None,
 ) -> ReviewResult:
     """End-to-end single review gate with all guards applied.
 
@@ -651,6 +655,15 @@ def review_gate(
     -> log cost -> commit success. Only a recorded timeout can reuse its attempt.
     """
     sensitive_values = _known_sensitive_values(settings_path, explicit_env)
+    try:
+        fix = resolve_review_fix(
+            mode, cd, write_paths, [handoff_dir, marker_path, cost_log_path, output_path],
+            add_dirs=add_dirs,
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        return ReviewResult("setup_failure", None, {
+            "detail": _redact_sensitive_text(str(exc), sensitive_values)
+        }, 1)
     try:
         requested_model = validate_requested_model(model)
         if (not isinstance(timeout_seconds, (int, float)) or isinstance(timeout_seconds, bool)
@@ -798,13 +811,20 @@ def review_gate(
             raise
         prompt = request_prompt
         if resume:
-            prompt = ("Continue the SAME unfinished review from the saved conversation. Reuse your inspection "
-                      "progress and finish with the self-contained verdict; do not modify primary-owned files."
-                      "\n\nOriginal request (unchanged):\n\n" + prompt)
+            if fix is None:
+                prompt = ("Continue the SAME unfinished review from the saved conversation. Reuse your inspection "
+                          "progress and finish with the self-contained verdict; do not modify primary-owned files."
+                          "\n\nOriginal request (unchanged):\n\n" + prompt)
+            else:
+                prompt = ("Continue the SAME unfinished review-and-fix gate from the saved conversation. Reuse your "
+                          "inspection progress, edit only the explicitly authorized files in the dedicated worktree "
+                          "to fix proven findings, run focused verification, and finish with the self-contained "
+                          "verdict; do not modify files outside the authorized scope."
+                          "\n\nOriginal request (unchanged):\n\n" + prompt)
         return {
             "argv": argv,
             "env": child_env,
-            "prompt": build_reviewer_prompt(prompt),
+            "prompt": build_reviewer_prompt(prompt, fix=fix),
         }
 
     def invoke(state: object) -> ReviewResult:
@@ -812,7 +832,7 @@ def review_gate(
         return run_review(
             list(payload.get("argv") or []),
             runner=runner,
-            env=payload.get("env"),
+            env=worktree_env(payload["env"]) if fix is not None else payload.get("env"),
             timeout_seconds=timeout_seconds,
             request_prompt=payload.get("prompt"),
             cwd=working_dir,
@@ -827,6 +847,8 @@ def review_gate(
         )
 
     def failure_detail(result: ReviewResult) -> str:
+        if result.status in {"fix_scope_violation", "fix_incomplete", "fix_verification_failure"}:
+            return result.envelope.get("detail") or "no result"
         value = result.envelope.get("result") if isinstance(result.envelope, dict) else None
         if isinstance(value, str) and value.strip():
             return value
@@ -854,6 +876,7 @@ def review_gate(
         failure_detail=failure_detail,
         cost_extra=cost_extra,
         continuation=continuation,
+        fix=fix,
     )
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -881,6 +904,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "from the locally resolved claude binary; omitted by default"
         ),
     )
+    add_review_mode_arguments(parser)
     return parser
 
 
@@ -909,6 +933,8 @@ def main(argv: Optional[list] = None) -> int:
         resume=args.resume,
         artifact_paths=args.artifact_paths,
         session_help_runner=subprocess.run,
+        mode=args.mode,
+        write_paths=args.write_path,
     )
     payload = {
         "status": result.status,
@@ -925,6 +951,10 @@ def main(argv: Optional[list] = None) -> int:
             else result.envelope.get("handoff_path")
         ),
     }
+    if "fix" in result.envelope:
+        payload["fix"] = result.envelope["fix"]
+    if (args.mode != REVIEW_MODE or args.write_path) and result.status == "setup_failure" and not payload["handoff_path"]:
+        payload["detail"] = result.envelope.get("detail")
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
     return 0 if result.status == "success" else 1
 
