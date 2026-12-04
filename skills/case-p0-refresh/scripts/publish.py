@@ -1,0 +1,147 @@
+"""Plan Banshan mutations and reconcile one fresh snapshot at a time."""
+
+import hashlib
+import json
+from copy import deepcopy
+
+if __package__:
+    from .trees import CHECK_FIELDS, check_readback, difference, node_fields, read_snapshot, walk
+else:
+    from trees import CHECK_FIELDS, check_readback, difference, node_fields, read_snapshot, walk
+
+
+def digest(payload: dict) -> str:
+    serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _tree_for_write(nodes: list, *, keep_ids: bool = False) -> list:
+    result = []
+    for node in nodes:
+        data = node_fields(node)
+        if keep_ids:
+            data["id"] = node["data"]["id"]
+        result.append({"data": data, "children": _tree_for_write(node.get("children", []), keep_ids=keep_ids)})
+    return result
+
+
+def _index(nodes: list) -> dict:
+    indexed = {}
+    for path, node in walk(nodes):
+        node_id = node["data"].get("id")
+        if not isinstance(node_id, str) or not node_id or node_id in indexed:
+            raise ValueError(f"{path}: missing or duplicate live node id")
+        indexed[node_id] = node
+    return indexed
+
+
+def _own_match(old: dict, desired: dict) -> bool:
+    existing_id = desired["data"].get("id")
+    if existing_id is not None and existing_id != old["data"]["id"]:
+        return False
+    left, right = node_fields(old), node_fields(desired)
+    # Execution progress is recorded by Banshan, so an omitted value reuses live state.
+    return all(left.get(field) == right.get(field) for field in CHECK_FIELDS
+               if field != "progress" or field in right)
+
+
+def _change_group(parent_id, before: list, after: list) -> dict:
+    removed = [
+        {"nodeId": node["data"]["id"], "title": node["data"]["text"], "nodes": sum(1 for _ in walk([node]))}
+        for node in before
+    ]
+    return {"parentNodeId": parent_id, "add": _tree_for_write(after), "remove": removed}
+
+
+def _changes(parent_id, before: list, desired: list) -> list[dict]:
+    groups = []
+    prefix = 0
+    for old, updated in zip(before, desired):
+        if not _own_match(old, updated):
+            break
+        groups.extend(_changes(old["data"]["id"], old["children"], updated.get("children", [])))
+        prefix += 1
+    if prefix < max(len(before), len(desired)):
+        groups.append(_change_group(parent_id, before[prefix:], desired[prefix:]))
+    return groups
+
+
+def build_plan(mode: str, snapshot: dict, desired: list, parent_id: str | None = None) -> dict:
+    case_id, root = read_snapshot(snapshot)
+    if not isinstance(desired, list):
+        raise ValueError("desired tree must be a list")
+    list(walk(desired))
+    nodes = root["children"]
+    indexed = _index(nodes)
+    before = _tree_for_write(nodes, keep_ids=True)
+    root_id = root.get("data", {}).get("id")
+    if parent_id == root_id:
+        parent_id = None
+    if parent_id is not None and parent_id not in indexed:
+        raise ValueError(f"unknown parent id: {parent_id}")
+    target = nodes if parent_id is None else indexed[parent_id].get("children", [])
+    target = _tree_for_write(target, keep_ids=True)
+    if mode == "new":
+        if parent_id is not None or nodes:
+            raise ValueError("new mode requires an empty target case")
+        groups = [_change_group(None, [], desired)] if desired else []
+    elif mode == "append":
+        groups = [_change_group(parent_id, [], desired)] if desired else []
+    elif mode == "update":
+        groups = _changes(parent_id, target, desired)
+    else:
+        raise ValueError(f"unknown writeback mode: {mode}")
+    payload = {"version": 1, "caseId": case_id, "mode": mode, "parentNodeId": parent_id,
+               "before": before, "groups": groups}
+    return {**payload, "planId": digest(payload)}
+
+
+def _batch(case_id: int, parent_id: str | None, nodes: list, plan_id: str) -> dict:
+    arguments = {"caseId": case_id, "nodeTreeList": nodes}
+    if parent_id is not None:
+        arguments["parentNodeId"] = parent_id
+    return {"status": "pending", "operation": "batchAddNode", "planId": plan_id, "arguments": arguments}
+
+
+def next_action(plan: dict, snapshot: dict, approval: str) -> dict:
+    payload = {key: value for key, value in plan.items() if key != "planId"}
+    if payload.get("version") != 1 or approval != plan.get("planId") or approval != digest(payload):
+        raise ValueError("approval must match the unchanged writeback plan")
+    case_id, root = read_snapshot(snapshot)
+    if case_id != plan["caseId"]:
+        raise ValueError("snapshot caseId differs from the approved target")
+
+    observed = root["children"]
+    _index(observed)
+    expected = deepcopy(plan["before"])
+    indexed = _index(expected)
+    originals = set(indexed)
+    closest = (-1, "")
+
+    def matches() -> bool:
+        nonlocal closest
+        count, error = difference(expected, observed, original_ids=originals)
+        if count >= closest[0]:
+            closest = count, error
+        return not error
+
+    for group in plan["groups"]:
+        parent_id = group["parentNodeId"]
+        children = expected if parent_id is None else indexed[parent_id]["children"]
+        additions = group["add"]
+        for index, node in enumerate(additions):
+            if matches():
+                return _batch(case_id, parent_id, additions[index:], approval)
+            children.append(node)
+
+        for removed in group["remove"]:
+            node_id = removed["nodeId"]
+            if matches():
+                return {"status": "pending", "operation": "deleteNode", "planId": approval,
+                        "arguments": {"caseId": case_id, "nodeId": node_id}}
+            children.remove(indexed[node_id])
+
+    if matches():
+        return {"status": "verified", "caseId": case_id, "planId": approval,
+                **check_readback(expected, observed)}
+    raise ValueError(f"live case differs from every approved writeback state: {closest[1]}")

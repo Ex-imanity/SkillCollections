@@ -1,0 +1,48 @@
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from test_refresh import assign_ids, point, scenario, snapshot
+
+SKILL = Path(__file__).resolve().parents[2] / "skills/case-p0-refresh"
+
+
+class StandaloneTest(unittest.TestCase):
+    def test_commands_run_from_a_copied_skill(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory)
+            shutil.copytree(SKILL, target / SKILL.name)
+            cli = target / SKILL.name / "scripts/p0_refresh.py"
+
+            def save(name, value):
+                (target / name).write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+
+            def run(*arguments):
+                result = subprocess.run([sys.executable, "-E", "-B", str(cli), *arguments], cwd=target,
+                                        text=True, capture_output=True, check=False)
+                self.assertEqual(0, result.returncode, result.stderr)
+                return json.loads(result.stdout)
+
+            save("mixed.json", snapshot(scenario("任务", "flow", point("可纳入", "old", 1)), case_id=101))
+            save("baseline.json", snapshot(scenario("历史任务", "baseline", point("旧", "hist")), case_id=99))
+            first = run("extract", "mixed.json")
+            self.assertEqual(["101#old"], list(first["candidates"]))
+            update = run("extract", "mixed.json", "--baseline", "baseline.json", "--whole-baseline")
+            self.assertCountEqual(["101#old", "99#hist"], update["candidates"])
+            desired = [scenario("整理后", None, point("可纳入", priority=1))]
+            save("inventory.json", first)
+            save("map.json", {"101#old": {"target": "1.1"}})
+            save("tree.json", desired)
+            self.assertEqual(1, run("check", "inventory.json", "tree.json", "map.json")["testPoints"])
+
+            save("empty.json", snapshot())
+            plan = run("plan", "new", "empty.json", "tree.json")
+            save("plan.json", plan)
+            action = run("next", "plan.json", "empty.json", "--approved", plan["planId"])
+            self.assertEqual("batchAddNode", action["operation"])
+            save("after.json", snapshot(*assign_ids(desired, "new")))
+            self.assertEqual("verified", run("next", "plan.json", "after.json", "--approved", plan["planId"])["status"])
