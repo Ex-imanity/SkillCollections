@@ -3,6 +3,11 @@
 .claude/
 .omc/
 **/.omc/
+# Project-level skill deploys (skills-manager symlinks; do not commit)
+.agents/skills/
+.codex/skills/
+.cursor/skills/
+.grok/skills/
 .DS_Store
 **/.DS_Store
 .task-state/
