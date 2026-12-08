@@ -34,6 +34,7 @@ Skill 不应直接用于不具备相应权限的环境。
 
 | Skill | 版本 | 适用场景 | 文档 |
 | --- | ---: | --- | --- |
+| `api-case-execution` | 0.1.0 | 执行已有 APP 用例的接口部分，按用例取证并记录待真机项 | [README](skills/api-case-execution/README.md) |
 | `case-design-strategy-skill` | 1.0.1 | 需求用例评审、覆盖度补充、边界/异常/权限/埋点分析 | [SKILL.md](skills/case-design-strategy-skill/SKILL.md) |
 | `case-lite` | 1.3.0 | 从飞书文档选章，生成小需求测试用例并支持搬山同步 | [README](skills/case-lite/README.md) |
 | `case-lite-lark` | 0.3.0 | 通过 lark-cli 选章生成用例并支持搬山同步，无需配置 stdio MCP | [README](skills/case-lite-lark/README.md) |

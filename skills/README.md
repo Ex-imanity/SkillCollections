@@ -9,6 +9,7 @@
 
 | Skill | 入口 |
 | --- | --- |
+| api-case-execution | [README.md](api-case-execution/README.md) |
 | case-design-strategy-skill | [SKILL.md](case-design-strategy-skill/SKILL.md) |
 | case-lite | [README.md](case-lite/README.md) |
 | case-lite-lark | [README.md](case-lite-lark/README.md) |
