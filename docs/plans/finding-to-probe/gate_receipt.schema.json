@@ -1,0 +1,389 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "gate_receipt",
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "isolation": {
+      "const": "same_uid_best_effort"
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "phase": {
+      "enum": [
+        "red",
+        "green"
+      ]
+    },
+    "spec_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "review_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "runner_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "env_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "base_tree_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "red_tree_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "candidate_tree_sha256": {
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "red_receipt_sha256": {
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "execution_key": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "started_utc": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "finished_utc": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "pytest_exit": {
+      "oneOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "required": [
+          "path",
+          "sha256"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 0,
+      "uniqueItems": true
+    },
+    "observations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "nodeid": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "when": {
+            "enum": [
+              "setup",
+              "call",
+              "teardown",
+              "collect"
+            ]
+          },
+          "outcome": {
+            "enum": [
+              "passed",
+              "failed",
+              "skipped"
+            ]
+          },
+          "wasxfail": {
+            "type": "boolean"
+          },
+          "exc_type": {
+            "oneOf": [
+              {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message_sha256": {
+            "oneOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "test_line": {
+            "oneOf": [
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "matched": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "nodeid",
+          "when",
+          "outcome",
+          "wasxfail",
+          "exc_type",
+          "message_sha256",
+          "test_line",
+          "matched"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 0,
+      "uniqueItems": true
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "severity": {
+            "enum": [
+              "P0",
+              "P1",
+              "P2",
+              "P3"
+            ]
+          },
+          "source_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "disposition": {
+            "enum": [
+              "required_fix",
+              "deferred",
+              "accepted_risk",
+              "false_positive",
+              "manual_only"
+            ]
+          },
+          "probe_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "minItems": 0,
+            "uniqueItems": true
+          },
+          "status": {
+            "enum": [
+              "RED_CONFIRMED",
+              "VERIFIED",
+              "OPEN",
+              "WAIVED",
+              "FAIL",
+              "BLOCKED"
+            ]
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "minItems": 0,
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "id",
+          "severity",
+          "source_line",
+          "disposition",
+          "probe_ids",
+          "status",
+          "reasons"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "status": {
+      "enum": [
+        "PASS",
+        "BLOCKED",
+        "FAIL"
+      ]
+    },
+    "reasons": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "\\S"
+      },
+      "minItems": 0,
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "version",
+    "isolation",
+    "run_id",
+    "phase",
+    "spec_sha256",
+    "review_sha256",
+    "runner_sha256",
+    "env_sha256",
+    "base_tree_sha256",
+    "red_tree_sha256",
+    "candidate_tree_sha256",
+    "red_receipt_sha256",
+    "execution_key",
+    "started_utc",
+    "finished_utc",
+    "pytest_exit",
+    "artifacts",
+    "observations",
+    "findings",
+    "status",
+    "reasons"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "phase": {
+            "const": "red"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "candidate_tree_sha256": {
+            "const": null
+          },
+          "red_receipt_sha256": {
+            "const": null
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "candidate_tree_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "red_receipt_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "PASS"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reasons": {
+            "const": []
+          },
+          "observations": {
+            "minItems": 1
+          },
+          "artifacts": {
+            "minItems": 1
+          }
+        },
+        "if": {
+          "properties": {
+            "phase": {
+              "const": "red"
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "pytest_exit": {
+              "const": 1
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "pytest_exit": {
+              "const": 0
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "reasons": {
+            "minItems": 1
+          }
+        }
+      }
+    }
+  ]
+}

@@ -46,7 +46,13 @@ venv/
 # --- Project-local scratch (do not commit) ---
 Review/
 skills/context-resilient-task/docs/
-docs/plans/
+docs/plans/*
+!docs/plans/finding-to-probe/
+docs/plans/finding-to-probe/*
+!docs/plans/finding-to-probe/gate_spec.schema.json
+!docs/plans/finding-to-probe/gate_receipt.schema.json
+!docs/plans/finding-to-probe/finding-to-probe-design.md
+!docs/plans/finding-to-probe/finding-to-probe-design-review.md
 docs/superpowers/
 .test-mrs-scripts/
 .test-mrs-*/
