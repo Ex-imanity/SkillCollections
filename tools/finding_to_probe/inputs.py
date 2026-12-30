@@ -17,20 +17,64 @@ def schema(name, value):
     require(validator.is_valid(value), f"invalid_{name}")
 
 
-def _review(spec, take):
+SKIPS = ("documentation", "no_required_fix", "unsupported_project", "simple_change")
+BLOCKS = ("missing_inputs", "untrusted", "approval_required")
+
+
+def _successful(summary):
+    require(isinstance(summary, dict) and summary.get("status") == "success"
+            and type(summary.get("exit_code")) is int and summary["exit_code"] == 0
+            and summary.get("resumable") is False and summary.get("handoff_path") is None
+            and isinstance(summary.get("output_path"), str), "summary_identity")
+
+
+def route(work, source, reason):
+    """Record the primary's pre-fix decision once. Never infer trust from review prose."""
+    raw = read(source)
+    summary = decode(raw, allow_metrics=True)
+    _successful(summary)
+    require(summary.get("probe") == {"status": "PENDING"} and "fix" not in summary, "not_pending")
+    report = absolute(summary["output_path"])
+    separate(work, source, report)
+    report_hash = sha(read(report))
+    require(summary.get("review_sha256") == report_hash, "report_changed")
+    require(reason in ("eligible", *SKIPS, *BLOCKS), "unknown_reason")
+    status = "SKIPPED" if reason in SKIPS else "BLOCKED"
+    if reason == "eligible":
+        status = "SELECTED"
+    event = dict(status=status, reason=reason, review_sha256=report_hash, summary_sha256=sha(raw))
+    path = work / "car.json"
+    if path.exists():
+        require(load(path) == event, "route_changed")
+    else:
+        require(not (work / "frozen").exists() and not (work / "runs").exists(), "already_started")
+        write(path, canonical(event))
+    return event
+
+
+def _review(spec, take, work):
     review = spec["review"]
     report = take("review.md", review["review_path"], review["review_sha256"]).decode()
     register = decode(take("register.json", **review["register"]))
     keys = ("review_sha256", "gate_id", "artifact_key")
     require(isinstance(register, dict) and set(register) == {*keys, "entries"} and all(register[k] == review[k] for k in keys),
             "register_identity")
+    route_path = work / "car.json"
+    bound = route_path.exists()
+    if bound:
+        require(review["summary"] is not None, "missing_summary")
     if review["summary"]:
-        summary = decode(take("summary.json", **review["summary"]), allow_metrics=True)
-        require(isinstance(summary, dict) and summary.get("status") == "success"
-                and type(summary.get("exit_code")) is int and summary["exit_code"] == 0
-                and summary.get("resumable") is False and summary.get("handoff_path") is None
-                and summary.get("output_path") == review["review_path"]
+        raw = take("summary.json", **review["summary"])
+        summary = decode(raw, allow_metrics=True)
+        _successful(summary)
+        require(summary["output_path"] == review["review_path"]
                 and all(summary[k] == review[k] for k in keys if k in summary), "summary_identity")
+        if bound or "probe" in summary:
+            require(bound and summary.get("probe") == {"status": "PENDING"} and "fix" not in summary
+                    and summary.get("review_sha256") == review["review_sha256"]
+                    and load(route_path) == dict(status="SELECTED", reason="eligible",
+                                                review_sha256=review["review_sha256"],
+                                                summary_sha256=sha(raw)), "route_mismatch")
 
     entries = register["entries"]
     findings = spec["findings"]
@@ -107,7 +151,7 @@ def materialize(spec, work, target=None, candidate=None):
             write(target / "assets" / name, data)
         return data
 
-    _review(spec, take)
+    _review(spec, take, work)
     dest = target / "red" if target else None
     if "repo" in spec["base"]:
         tree = git_tree(base, spec["base"]["base_ref"], dest)

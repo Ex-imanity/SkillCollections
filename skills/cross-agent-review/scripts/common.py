@@ -263,6 +263,15 @@ class ReviewResult:
     text: Optional[str]
     envelope: dict
     exit_code: int
+    review_sha256: Optional[str] = None
+
+    def probe_handoff(self, mode: str) -> dict:
+        """Expose only persisted review identity. Never start project code here."""
+        if self.status != "success" or not self.review_sha256:
+            return {}
+        probe = ({"status": "PENDING"} if mode == "review"
+                 else {"status": "SKIPPED", "reason": "review_and_fix"})
+        return {"review_sha256": self.review_sha256, "probe": probe}
 
 
 # --- round cap ---------------------------------------------------------------
@@ -1184,6 +1193,7 @@ def persist_success(
     if fix is not None:
         body += "\n## Worktree changes\n\n```json\n" + json.dumps(fix, ensure_ascii=True, indent=2) + "\n```\n"
     _atomic_write_text(output_path, body)
+    result.review_sha256 = hashlib.sha256(body.replace("\n", os.linesep).encode("utf-8")).hexdigest()
     return output_path
 
 # --- cost logging ------------------------------------------------------------

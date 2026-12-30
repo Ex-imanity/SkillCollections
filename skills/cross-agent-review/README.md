@@ -2,6 +2,14 @@
 
 让任一受支持的本机 Agent CLI 审核主 agent 的计划或代码，并返回带证据的结论。主 agent 负责验收和任务连续性。默认只审核。用户显式授权后，reviewer 可以在独立 worktree 中先审后改。Codex、ClaudeCode、Antigravity 和 Grok 使用同一套模式参数。
 
+## 评审后怎么验收
+
+2.8.0 由主 Agent 判断是否需要逐项复验。普通互审无需安装测试工具。CLI 不会自行运行项目代码，也不会自动修复或再请一次 reviewer。审核并修复模式已经越过修复前的复现时点，沿用独立检查改动的流程。
+
+- 正常审核使用绝对报告路径，保留原始 stdout JSON。成功保存后会多出类似 `{"review_sha256":"…","probe":{"status":"PENDING"}}` 的字段。收到报告只代表评审完成。
+- 主 Agent 按[复验条件](references/cross-agent-review-protocol.md#post-review-verification)记录处理结果。文档或不适用的项目沿用原流程，缺少可信前提时记录阻断。独立工具仅用于已授权、可信、可离线复现的 pytest 项目。它没有网络沙箱，原件、工作目录与回执需私有保管。
+- 合格任务先复现再修复。查看 GREEN 逐项报告及未决项。失败、阻断或缺回执时不得宣称自动通过。未启用工具时无需更换 CAR 版本即可继续普通审核。
+
 ## 何时触发
 
 - 需要「让另一个本地 agent review 这个计划/PR」「Codex 写、ClaudeCode/Antigravity/Grok 评审」「Antigravity 写、Codex/Claude/Grok 审」「四方互审」这类跨代理评审 handoff 时。

@@ -1,6 +1,6 @@
 ---
 name: cross-agent-review
-version: 2.7.0
+version: 2.8.0
 description: >-
   Use when one local AI agent (Codex, ClaudeCode, Antigravity, or Grok) should
   have a DIFFERENT local agent review a plan or code, with optional authorized
@@ -96,6 +96,14 @@ with a minimal `PATH`-only `--version` subprocess. It reports whether a found
 CLI has a supported review route; detected-but-unsupported CLIs are diagnostic
 only and are never selected automatically. It neither forwards credentials nor
 starts a review or model request.
+
+## After the reviewer returns
+
+Keep the original CLI JSON and absolute report path. Before fixing, the primary must resolve a
+`probe.status=PENDING` per [post-review verification](references/cross-agent-review-protocol.md#post-review-verification).
+Only trusted, authorized offline pytest changes qualify. Record the reason otherwise.
+Never count a review, selection or RED alone as verified, downgrade failed verification to a skip,
+or call another reviewer for this step.
 
 ## Non-negotiable guards (from the protocol)
 

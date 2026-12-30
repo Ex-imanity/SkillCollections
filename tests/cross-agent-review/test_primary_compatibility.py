@@ -1,5 +1,6 @@
 """Source CLI wiring from either primary to a local fake Codex reviewer."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -60,6 +61,8 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':1,'output_toke
             self.assertEqual(result.returncode, 0, result.stderr)
             payload = json.loads(result.stdout)
             self.assertEqual(payload["status"], "success")
+            self.assertEqual(payload["probe"], {"status": "PENDING"})
+            self.assertEqual(payload["review_sha256"], hashlib.sha256((root / "review.md").read_bytes()).hexdigest())
             self.assertEqual(payload["session_id"], "6af477c9-c158-4eac-9f37-ae0054718c0d")
             self.assertEqual(json.loads((root / "observed-primary.json").read_text())["primary"], primary)
             self.assertEqual(json.loads((root / "rounds.json").read_text())["fixture"],
@@ -119,6 +122,8 @@ print(json.dumps({'event':'result','result':{'conversation_id':sid,'status':'SUC
             self.assertEqual(result.returncode, 0, result.stderr)
             payload = json.loads(result.stdout)
             self.assertEqual(payload["status"], "success")
+            self.assertEqual(payload["probe"], {"status": "PENDING"})
+            self.assertEqual(payload["review_sha256"], hashlib.sha256((root / "review.md").read_bytes()).hexdigest())
             self.assertEqual(payload["session_id"], "f7965130-c060-4181-abcf-4fadb1054401")
             self.assertEqual(json.loads((root / "observed-primary.json").read_text())["primary"], primary)
             self.assertEqual(json.loads((root / "rounds.json").read_text())["fixture"],

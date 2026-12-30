@@ -1,4 +1,4 @@
-"""Entry point for the three supervised, offline phases."""
+"""Optional CAR routing and the three supervised, offline phases."""
 import argparse
 import json
 import os
@@ -12,10 +12,13 @@ from .files import Blocked, absolute, load, require, separate
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     commands = parser.add_subparsers(dest="action", required=True)
-    for action in ("freeze", "verify-red", "verify-green"):
+    for action in ("route", "freeze", "verify-red", "verify-green"):
         task = commands.add_parser(action, allow_abbrev=False)
         task.add_argument("--work-dir", required=True)
-        if action == "freeze":
+        if action == "route":
+            task.add_argument("--summary", required=True)
+            task.add_argument("--reason", choices=("eligible", *inputs.SKIPS, *inputs.BLOCKS), required=True)
+        elif action == "freeze":
             task.add_argument("--spec", required=True)
             task.add_argument("--register-sha256", required=True)
         else:
@@ -28,7 +31,10 @@ def main():
     os.umask(0o077)
     try:
         work = absolute(args.work_dir)
-        if args.action == "freeze":
+        if args.action == "route":
+            source = absolute(args.summary)
+            separate(work, source)
+        elif args.action == "freeze":
             source = absolute(args.spec)
             spec = load(source)
             inputs.schema("spec", spec)
@@ -40,7 +46,9 @@ def main():
             if args.action == "verify-green":
                 separate(work, absolute(args.candidate_dir))
         with core.locked(work):
-            if args.action == "freeze":
+            if args.action == "route":
+                result = inputs.route(work, source, args.reason)
+            elif args.action == "freeze":
                 result = inputs.freeze(work, source, args.register_sha256)
             elif args.action == "verify-red":
                 result = core.verify(work, args.spec_sha256, args.freeze_sha256)
@@ -53,7 +61,7 @@ def main():
             ParseError, RecursionError) as exc:
         result = dict(status="BLOCKED", reasons=[type(exc).__name__])
     print(json.dumps(result, ensure_ascii=False))
-    return {"PASS": 0, "FAIL": 1, "BLOCKED": 2}[result["status"]]
+    return {"SELECTED": 0, "SKIPPED": 0, "PASS": 0, "FAIL": 1, "BLOCKED": 2}[result["status"]]
 
 
 if __name__ == "__main__":

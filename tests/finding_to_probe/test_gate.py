@@ -459,3 +459,83 @@ class GateCase(unittest.TestCase):
         finding.update(disposition='deferred', severity='P2', waiver_owner='stray')
         with self.assertRaises(files.Blocked):
             inputs.schema('spec', self.spec)
+
+    def car_summary(self, **changes):
+        info = dict(status='success', exit_code=0, resumable=False, handoff_path=None,
+                    output_path=str(self.report), review_sha256=sha(self.report.read_bytes()),
+                    probe={'status': 'PENDING'})
+        info.update(changes)
+        ref = put(self.root / 'summary.json', info)
+        self.spec['review']['summary'] = ref
+        return ref['path']
+
+    def route(self, path, reason='eligible', code=0):
+        run = subprocess.run([sys.executable, '-B', '-m', 'tools.finding_to_probe', 'route',
+                              '--work-dir', str(self.work), '--summary', path, '--reason', reason],
+                             cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, code, (run.stdout, run.stderr))
+        return json.loads(run.stdout)
+
+    def test_car_round_trip(self):
+        path = self.car_summary()
+        event = self.route(path)
+        self.assertEqual(event['status'], 'SELECTED')
+        self.assertEqual(event['review_sha256'], self.spec['review']['review_sha256'])
+        self.assertEqual(self.route(path), event)
+        self.freeze()
+        self.route(path, 'documentation', 2)
+        red = self.red()
+        green = self.verify(red)
+        self.assertEqual(json.loads(Path(green['receipt']).read_bytes())['review_sha256'],
+                         event['review_sha256'])
+        self.assertEqual(self.verify(red), green)
+
+    def test_car_skip_and_missing_inputs_cannot_turn_green(self):
+        path = self.car_summary()
+        for reason, status, code in [('documentation', 'SKIPPED', 0), ('missing_inputs', 'BLOCKED', 2)]:
+            self.work = self.root / reason
+            event = self.route(path, reason, code)
+            self.assertEqual(event['status'], status)
+            self.assertEqual(event['reason'], reason)
+            self.assertFalse((self.work / 'runs').exists())
+            self.route(path, 'eligible', 2)
+            self.freeze(2)
+
+    def test_car_failed_red_stays_failed(self):
+        path = self.car_summary()
+        self.route(path)
+        (self.base / 'maths.py').write_text('def total(): return 3\n')
+        updated = self.make_spec()
+        self.spec.update(base=updated['base'], base_tree_sha256=updated['base_tree_sha256'])
+        self.freeze()
+        failed = self.red(1)
+        self.assertEqual(failed, self.red(1))
+        self.route(path, 'simple_change', 2)
+        self.verify(failed, 2)
+
+    def test_car_report_drift_and_route_loss(self):
+        path = self.car_summary()
+        self.freeze(2)
+        self.route(path)
+        self.freeze()
+        event = self.work / 'car.json'
+        self.assertEqual(event.stat().st_mode & 0o777, 0o600)
+        event.unlink()
+        self.red(2)
+        self.route(path, code=2)
+        self.report.write_text('changed')
+        self.work = self.root / 'other'
+        self.route(path, code=2)
+
+    def test_car_rejects_false_and_changed_handoff(self):
+        for changes in [dict(review_sha256='0'*64), dict(exit_code=False), dict(resumable=True),
+                        dict(probe={'status': 'SKIPPED'}), dict(status='failure'), dict(fix={})]:
+            self.route(self.car_summary(**changes), code=2)
+            self.assertFalse((self.work / 'car.json').exists())
+        path = self.car_summary()
+        self.route(path)
+        self.spec['review']['summary'] = None
+        self.freeze(2)
+        self.car_summary(attempt=2)
+        self.freeze(2)
+        self.assertFalse((self.work / 'frozen').exists())

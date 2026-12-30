@@ -951,6 +951,7 @@ def main(argv: Optional[list] = None) -> int:
             else result.envelope.get("handoff_path")
         ),
     }
+    payload.update(result.probe_handoff(args.mode))
     if "fix" in result.envelope:
         payload["fix"] = result.envelope["fix"]
     if (args.mode != REVIEW_MODE or args.write_path) and result.status == "setup_failure" and not payload["handoff_path"]:

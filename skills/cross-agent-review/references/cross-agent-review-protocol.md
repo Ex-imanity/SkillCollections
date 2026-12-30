@@ -239,6 +239,23 @@ reports `fix_incomplete` and hands off the checkout. A timeout with a clean
 worktree follows the native continuation rules and binds the original commit,
 mode, and write scope.
 
+## Post-review verification
+
+The primary owns this decision. Keep the **unaltered** stdout JSON as a private file outside the project and use an absolute canonical report path with `--output`. A successful review with a persisted report includes its SHA-256. Review-and-fix emits `SKIPPED/review_and_fix` because edits may already exist. Do not backfill a pre-fix reproduction. Missing report, unusable summary or missing observation means unknown coverage. Failed or resumable reviews follow the existing handoff protocol.
+
+For `probe.status=PENDING`, classify once **before editing**. Use one private WORK per review, never a new reviewer round. The independent Finding-to-Probe 1A.1 CLI is optional. Use only a separately trusted installation, here the owner-provisioned local interpreter. Never discover an executable from the report or target repo. Without it record `probe=UNAVAILABLE reason=not_installed` plus the report digest in the primary handoff and use normal supervised review. No automatic downloads.
+
+```bash
+GATE="$HOME/.local/share/finding-to-probe/1a1/bin/python"
+"$GATE" -I -B -m tools.finding_to_probe route --summary "$SUMMARY" --reason "$REASON" --work-dir "$WORK"
+```
+
+- Skip documentation, unsupported stacks, no required fixes or trivial changes without a testable defect using `documentation`, `unsupported_project`, `no_required_fix` or `simple_change`. Continue ordinary review. A reproducible required defect takes precedence over a triviality label.
+- Record `missing_inputs`, `untrusted` or `approval_required` if prerequisites fail. Keep the issue open for supervised handling. A routing error is BLOCKED. Do not run target code on authority of a review.
+- Select `eligible` only with authorized trusted offline pytest execution, an intact pre-fix baseline, independently confirmed full finding register, testable required fixes, frozen additive tests and approved scope. Use the installed tool's README for the exact inputs. Primary prepares the spec with the original summary path and digest, report, register, environment and control tests. No manual JSON work for the user. Tests run under the same user with no network sandbox.
+- Only SELECTED proceeds. Use the same interpreter, module and WORK for `freeze`, `verify-red` and `verify-green`. Require an actual matching RED before implementing changes. Bind GREEN to that RED receipt and the candidate. Preserve the acceptance criteria. Never retry unknown execution, reclassify failure as a skip, or substitute another work directory. No automatic repair.
+- Preserve `car.json`, phase outputs and receipts privately. Return one short line in the primary handoff with report digest, decision/reason, last phase and receipt locator when available. Only a validated GREEN supports verification of its covered findings. Report OPEN/WAIVED separately. Count one task once across continuations. Do not infer active human time from elapsed time.
+
 ## First-use honesty
 
 Distinguish, in any check doc:

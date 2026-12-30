@@ -160,6 +160,7 @@ else:
                 try:
                     self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
                     result = json.loads(completed.stdout)
+                    self.assertEqual(result["probe"], {"status": "SKIPPED", "reason": "review_and_fix"})
                     self.assertEqual(["artifact.md"], result["fix"]["changed_paths"])
                     self.assertEqual("fixed by " + reviewer, edited.read_text())
                     self.assertEqual("original\n", (self.primary / "artifact.md").read_text())
@@ -176,6 +177,7 @@ else:
     def test_reports_out_of_scope_edit_and_preserves_worktree(self):
         code, result = self.run_codex("other.md")
         self.assertEqual((1, "fix_scope_violation"), (code, result["status"]))
+        self.assertNotIn("probe", result)
         self.assertEqual(["other.md"], result["fix"]["changed_paths"])
         self.assertIn("other.md", Path(result["handoff_path"]).read_text())
         self.assertEqual("fixed\n", (self.peer / "other.md").read_text())
