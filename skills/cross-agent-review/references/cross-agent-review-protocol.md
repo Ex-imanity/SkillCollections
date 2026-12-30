@@ -201,6 +201,8 @@ Important Antigravity headless differences:
 
 Must be passed explicitly for every direction (the reviewer starts blind — no MRS/context auto-discovery): target artifact paths, review questions, evidence/acceptance criteria, readable/working dirs, output language, and cost approval appropriate to the route. Judge readiness on a verified success envelope. Any runner exception, timeout, invalid envelope/provenance, auth failure, setup/cost/persistence I/O failure, damaged marker, or cap refusal returns non-zero and makes a best effort to write a redacted durable handoff; if handoff persistence itself fails, the structured result records `handoff_error`.
 
+Working-directory (`--cd`) boundary: by default, point `--cd` at the trusted target repository root (or a clean linked Git worktree) so the reviewer can discover repository-local `AGENTS.md`/`GEMINI.md` rules, project-level `.agents/skills/`, Git history, and pre-existing comparator code. Use an external staging/copy directory as `--cd` only for intentionally self-contained document-only reviews (or when the caller explicitly copies required rules and comparators into that scope), knowing that repository-level rules, project skills, and Git context will not be auto-discovered there.
+
 `--model` is optional in all directions. Omit it to let the local CLI choose
 its configured default. A valid value is passed as one native
 `--model=<value>` argv token and written as `requested_model` only in the
